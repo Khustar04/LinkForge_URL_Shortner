@@ -1,6 +1,6 @@
 # LinkForge
 
-**V1.0 Basic URL Shortener**
+**V2 Phase 1 — User registration**
 
 LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQL and gives each one a short link. Following a short link returns a temporary redirect to the original destination.
 
@@ -10,8 +10,9 @@ LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQ
 - Persist links in PostgreSQL and resolve them with HTTP `302 Found` and `Cache-Control: no-store`.
 - Validate destinations and return RFC 9457 ProblemDetail responses with stable error codes.
 - Generate short URLs from a configured base URL and expose a simple health endpoint.
+- Register users with unique normalized emails and salted BCrypt password hashes.
 
-Built with Java 21, Spring Boot 4.1.3, Spring MVC, Spring Data JPA, Hibernate, Flyway, and PostgreSQL 18.7. The Maven Wrapper 3.3.4 uses Maven 3.9.15. Tests use JUnit, Mockito, MockMvc, and PostgreSQL through a dedicated database or Testcontainers.
+Built with Java 21, Spring Boot 4.1.3, Spring MVC, Spring Data JPA, Hibernate, Flyway, and PostgreSQL 18.7. Spring Boot manages Spring Security Crypto 7.1.3 for password hashing. The Maven Wrapper 3.3.4 uses Maven 3.9.15. Tests use JUnit, Mockito, MockMvc, and PostgreSQL through a dedicated database or Testcontainers.
 
 ## Architecture and storage
 
@@ -58,13 +59,37 @@ The destination must be an absolute HTTP or HTTPS URL of up to 2,048 characters.
 
 `GET /{shortCode}` returns `302 Found` with the original destination in `Location`, `Cache-Control: no-store`, and an empty body. Codes are case-sensitive. A browser follows the redirect automatically. Use `curl -i` without `-L` to inspect the first response.
 
+### Register a user
+
+`POST /api/v1/auth/register` accepts `Content-Type: application/json`. Use a disposable account in a local test environment.
+
+```json
+{"name":"Example Person","email":"Person.Name+demo@example.test","password":"example-only-passphrase"}
+```
+
+The API returns `201 Created` with a generated ID and timestamp.
+
+```json
+{"id":1,"name":"Example Person","email":"person.name+demo@example.test","createdAt":"2026-12-06T07:30:00Z"}
+```
+
+- The name is required, supports Unicode, and is limited to 100 Unicode code points after trimming surrounding whitespace. Control characters are rejected.
+- The email is required. LinkForge trims surrounding whitespace and lowercases the address with `Locale.ROOT`. It accepts ASCII dot-atom addresses with a dotted domain, up to 254 characters overall. Dots and plus tags are preserved. Email delivery and ownership verification are outside this phase.
+- The password is required and must have at least 15 Unicode code points and at most 72 UTF-8 bytes. The byte limit comes from BCrypt. LinkForge rejects oversized passwords before hashing and preserves spaces and Unicode exactly as submitted. There are no character-class rules.
+
+Flyway V2 adds `users` with a generated `BIGINT` ID, `VARCHAR(100)` name, `VARCHAR(254)` email, `VARCHAR(255)` password hash, and `TIMESTAMPTZ` creation time. All fields are required. A check constraint requires lowercase ASCII email storage. The named `users_email_key` constraint enforces uniqueness for that canonical form. Accounts and URLs are independent.
+
+Registration checks for an existing address before hashing with BCrypt cost 12 and a fresh salt. Hashing completes before the short insert transaction starts. If two requests race, PostgreSQL decides which insert succeeds. Only a violation of `users_email_key` becomes a duplicate-email response. Registration creates an account without a login session or token.
+
 ### HTTP errors
 
 Errors use `application/problem+json` with the RFC 9457 fields and a stable `errorCode` extension.
 
 - **400** — `INVALID_URL` for rejected destinations or `MALFORMED_JSON` for missing or unreadable request bodies.
+- **400** — `INVALID_NAME`, `INVALID_EMAIL`, or `INVALID_PASSWORD` for a rejected registration field.
 - **404** — `URL_NOT_FOUND` for an absent seven-character code or `RESOURCE_NOT_FOUND` for an unmatched route.
 - **405** — `METHOD_NOT_ALLOWED`, with the supported methods in `Allow`.
+- **409** — `EMAIL_ALREADY_EXISTS` when the normalized email is already registered.
 - **415** — `UNSUPPORTED_MEDIA_TYPE` for an unsupported request content type.
 - **Other MVC client errors** — `REQUEST_ERROR`, including HTTP 406.
 - **503** — `SHORT_CODE_GENERATION_FAILED` after five collisions or `DATABASE_UNAVAILABLE` for a JDBC connection failure.
@@ -168,6 +193,8 @@ curl.exe -i "$base/$($link.shortCode)"
 curl.exe -i "$base/bad-code"
 ```
 
+In Postman, send the registration example as raw JSON to `http://localhost:8080/api/v1/auth/register`. Check the four public fields in the 201 response. Resend with the same email and then with different capitalization. Both should return 409. Try an invalid name, email, and short password separately, followed by malformed JSON. Check the 400 error codes and confirm the response omits sensitive values. Repeat the V1 health, URL creation, and redirect checks above.
+
 ## Automated tests
 
 With all `TEST_DB_*` variables absent, integration tests use Docker and a disposable Testcontainers PostgreSQL 18.7 server. Without Docker, explicitly set all three variables for a dedicated PostgreSQL database.
@@ -195,7 +222,13 @@ If the wrapper cannot use the cache or download Maven, select JDK 21 and invoke 
 
 [GitHub Actions](.github/workflows/ci.yml) uses Java 21 and a PostgreSQL 18.7 service with throwaway job credentials. Those credentials exist only to initialize and use the service container for one job. Application credentials remain private and are never needed by CI.
 
-## Verification
+## V2 Phase 1 verification
+
+- Windows Maven Wrapper `clean verify` passed 128 tests with Java 21.0.11, Maven 3.9.15, and PostgreSQL 18.7. This includes all 91 V1 tests and 37 registration tests. There were zero failures, errors, or skipped tests.
+- In a disposable database, a link created by the V1 JAR still redirected after the V2 JAR applied the new migration and validated the schema. The V2 JAR also passed the live health, URL creation, redirect, registration, duplicate-email, and invalid-input checks.
+- PostgreSQL integration tests verified the BCrypt byte boundary, password matching and salting, database constraint handling, scoped cleanup, and one successful insert for two concurrent requests for the same normalized email.
+
+## V1 verification baseline
 
 - Windows wrapper version check and `clean verify` passed with Java 21.0.11, Maven 3.9.15, and a dedicated PostgreSQL 18.7 test database. All 91 tests passed, including the original 86. There were zero failures, errors, or skipped tests. The 76 unit and MVC cases, including database-selection unit tests, also passed with all database variables unset.
 - The suite covered real PostgreSQL uniqueness, independent retry transactions, concurrent creation, redirect and error handling, and database selection. A seeded unrelated row survived cleanup and the separate development database was untouched by the suite.
@@ -218,8 +251,8 @@ API errors omit database diagnostics, stack traces, submitted destinations, and 
 ## Roadmap and limitations
 
 - **V1.0** implements creation, persistence, redirects, and standardized API errors. Links have no expiration, ownership, edit or delete API, or click statistics.
-- **V2, planned** — scoped link management and expiration, with compatibility tests for V1.
+- **V2 Phase 1** implements registration and secure password storage. Login, JWT authentication, authorization, and URL ownership remain planned.
 - **V3, planned** — evaluate operational monitoring and abuse controls before wider use.
 
-This repository is a local portfolio backend. CI runs the build and tests only.
+The explicit HTTP 409 response reveals account existence. Address account enumeration and registration abuse, including controls on repeated requests, before a public deployment. This repository is a local portfolio backend. CI runs the build and tests only.
 

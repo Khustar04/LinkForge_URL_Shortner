@@ -26,6 +26,13 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
+    @ExceptionHandler(RegistrationException.class)
+    ResponseEntity<Object> registrationFailure(RegistrationException error, HttpServletRequest request) {
+        RegistrationException.Reason reason = error.getReason();
+        int status = reason == RegistrationException.Reason.EMAIL_ALREADY_EXISTS ? 409 : 400;
+        return problem(status, reason.name(), error.getMessage(), HttpHeaders.EMPTY, request);
+    }
+
     @ExceptionHandler({InvalidUrlException.class, UrlNotFoundException.class, ShortCodeGenerationException.class})
     ResponseEntity<Object> domainFailure(RuntimeException error, HttpServletRequest request) {
         if (error instanceof InvalidUrlException) {
