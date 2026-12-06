@@ -33,6 +33,7 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
+@WithApiSecurity
 @WebMvcTest(controllers = UrlController.class, properties = "app.base-url=https://go.example/")
 @Import(UrlService.class)
 class UrlControllerTests {

@@ -59,6 +59,11 @@ public class User {
         return email;
     }
 
+    @JsonIgnore
+    public String getPasswordHash() {
+        return passwordHash;
+    }
+
     public Instant getCreatedAt() {
         return createdAt;
     }

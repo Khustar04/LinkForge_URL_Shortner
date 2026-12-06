@@ -176,3 +176,45 @@ Registration errors use the same ProblemDetail contract as the V1 API. Validatio
 
 The [README registration example](../README.md#register-a-user) and [smoke check](../README.md#smoke-check) show how to exercise the endpoint manually. Integration tests reuse the dedicated PostgreSQL configuration and scope cleanup to fixture rows.
 
+## V2 Phase 2 authentication
+
+```mermaid
+sequenceDiagram
+    actor Client
+    participant Filter as Spring Security filter chain
+    participant API as LoginController
+    participant Service as LoginService
+    participant Provider as DaoAuthenticationProvider
+    participant DB as PostgreSQL
+    participant JWT as Nimbus JWT encoder / decoder
+    Client->>Filter: POST /api/v1/auth/login with JSON
+    Filter->>API: Allow public route
+    API->>Service: LoginRequest
+    Service->>Provider: Authenticate normalized email and exact password
+    Provider->>DB: Load account by email
+    Provider->>Provider: Verify BCrypt password
+    Provider-->>Service: Authenticated principal with immutable user ID
+    Service->>JWT: Sign access claims with HS256
+    Service-->>Client: 200, Bearer access token and lifetime
+    Client->>Filter: GET /api/v1/auth/me with Authorization Bearer
+    Filter->>JWT: Verify signature and validate claims
+    Filter->>API: Verified JWT principal
+    API->>Service: Read the verified subject as the user ID
+    Service->>DB: Load public profile by primary key
+    Service-->>Client: 200 public profile with no-store
+```
+
+The login endpoint trims and normalizes email with the registration policy and passes the original password to the existing BCrypt encoder through `AuthenticationManager` and `DaoAuthenticationProvider`. The provider performs its built-in unknown-user timing mitigation. Incorrect passwords and unknown emails return the same `INVALID_CREDENTIALS` response. The account lookup completes before password verification. The provider does not update the stored hash on login.
+
+JWTs have a header, payload, and signature. The header identifies HS256 and the access-token type `at+jwt`. The payload contains only `sub`, `iss`, `aud`, `iat`, and `exp`. A JWT signature protects the integrity of these fields. Anyone holding the token can read the encoded header and payload. The subject is a positive numeric user ID encoded as a string. An internal ID is stable even if an email changes, and it keeps personal information out of the token.
+
+Nimbus verifies the signature using the locally configured key and a pinned HS256 algorithm. The validator requires the access-token type, configured issuer and audience, canonical subject, issuance time, and expiration. It checks an optional not-before time and rejects nonpositive or excessively long validity intervals. The allowance for clock skew is 30 seconds. Tokens past that allowance fail even when their signatures are valid. The issuance lifetime defaults to 900 seconds and can be configured between 60 and 3,600 seconds. The decoder also treats the configured lifetime as the maximum accepted interval.
+
+Spring Security authenticates Bearer headers before controllers run. The chain is stateless, disables form login, HTTP Basic, and request caching, and grants no administrative authorities. It never sets an authentication cookie. CSRF protection is disabled because browsers do not automatically add the application's explicitly supplied Bearer header. Revisit this decision before accepting authentication in cookies. Cross-origin requests receive no application-wide CORS permission.
+
+The [endpoint access list](../README.md#sign-in-and-retrieve-the-current-user) names the public methods and protected profile route. For other requests, the chain checks which MVC handler would run. It allows the existing redirect controller for GET and lets MVC produce its standard routing errors. A mapped route outside the allowlist is denied, even if its path resembles a short code. Internal error dispatches can still render a response.
+
+`AuthenticationEntryPoint` writes 401 ProblemDetail responses and Bearer challenges when authentication is missing or invalid. `AccessDeniedHandler` writes 403 when a verified identity cannot access a mapped endpoint. `GlobalExceptionHandler` handles errors after MVC receives the request, including login validation, incorrect credentials, database failures, and tokens that reference a missing account. Both layers use the same ProblemDetail fields.
+
+The application keeps no token or session table. A token can be presented again until it expires unless the account is gone or the signing key changes. There is no refresh or per-token revocation mechanism. Keep the symmetric key private and use HTTPS outside local development; anyone with the key can sign tokens and anyone with a valid token can act as its subject during the validity window.
+

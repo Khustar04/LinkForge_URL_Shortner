@@ -81,7 +81,7 @@ public class AuthService {
         return name;
     }
 
-    private static String normalizeEmail(String input) {
+    static String normalizeEmail(String input) {
         if (input == null || input.codePoints().anyMatch(Character::isISOControl)) {
             throw new RegistrationException(INVALID_EMAIL);
         }
@@ -96,12 +96,15 @@ public class AuthService {
     }
 
     private static void validatePassword(String password) {
-        if (password == null || password.length() > MAX_BCRYPT_BYTES
-                || password.codePointCount(0, password.length()) < MIN_PASSWORD_CODE_POINTS
-                || hasUnpairedSurrogate(password)
-                || password.getBytes(StandardCharsets.UTF_8).length > MAX_BCRYPT_BYTES) {
+        if (!isBcryptInput(password) || password.codePointCount(0, password.length()) < MIN_PASSWORD_CODE_POINTS) {
             throw new RegistrationException(INVALID_PASSWORD);
         }
+    }
+
+    static boolean isBcryptInput(String password) {
+        return password != null && !password.isEmpty() && password.length() <= MAX_BCRYPT_BYTES
+                && !hasUnpairedSurrogate(password)
+                && password.getBytes(StandardCharsets.UTF_8).length <= MAX_BCRYPT_BYTES;
     }
 
     private static boolean hasUnpairedSurrogate(String input) {

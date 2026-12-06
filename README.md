@@ -1,6 +1,6 @@
 # LinkForge
 
-**V2 Phase 1 — User registration**
+**V2 Phase 2 — JWT authentication**
 
 LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQL and gives each one a short link. Following a short link returns a temporary redirect to the original destination.
 
@@ -11,8 +11,9 @@ LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQ
 - Validate destinations and return RFC 9457 ProblemDetail responses with stable error codes.
 - Generate short URLs from a configured base URL and expose a simple health endpoint.
 - Register users with unique normalized emails and salted BCrypt password hashes.
+- Sign in with email and password and use a signed access token to retrieve the current account.
 
-Built with Java 21, Spring Boot 4.1.3, Spring MVC, Spring Data JPA, Hibernate, Flyway, and PostgreSQL 18.7. Spring Boot manages Spring Security Crypto 7.1.3 for password hashing. The Maven Wrapper 3.3.4 uses Maven 3.9.15. Tests use JUnit, Mockito, MockMvc, and PostgreSQL through a dedicated database or Testcontainers.
+Built with Java 21, Spring Boot 4.1.3, Spring MVC, Spring Data JPA, Hibernate, Flyway, and PostgreSQL 18.7. Spring Boot manages Spring Security 7.1.3, including BCrypt password hashing and the Nimbus-backed JWT resource server. The Maven Wrapper 3.3.4 uses Maven 3.9.15. Tests use JUnit, Mockito, MockMvc, and PostgreSQL through a dedicated database or Testcontainers.
 
 ## Architecture and storage
 
@@ -81,12 +82,44 @@ Flyway V2 adds `users` with a generated `BIGINT` ID, `VARCHAR(100)` name, `VARCH
 
 Registration checks for an existing address before hashing with BCrypt cost 12 and a fresh salt. Hashing completes before the short insert transaction starts. If two requests race, PostgreSQL decides which insert succeeds. Only a violation of `users_email_key` becomes a duplicate-email response. Registration creates an account without a login session or token.
 
+### Sign in and retrieve the current user
+
+Send `POST /api/v1/auth/login` with `Content-Type: application/json` and the credentials of a registered test account.
+
+```json
+{"email":"Person.Name+demo@example.test","password":"example-only-passphrase"}
+```
+
+On success, HTTP 200 includes `Cache-Control: no-store` and `Pragma: no-cache`.
+
+```json
+{"accessToken":"<signed access token>","tokenType":"Bearer","expiresIn":900}
+```
+
+Send `GET /api/v1/auth/me` with `Authorization: Bearer <access token>`. HTTP 200 returns the ID, name, email, and creation timestamp of the account named by the verified token subject and sets `Cache-Control: no-store`.
+
+| Method and path | Access |
+| --- | --- |
+| `POST /api/v1/auth/register` | Public |
+| `POST /api/v1/auth/login` | Public |
+| `GET /api/v1/health` | Public |
+| `POST /api/v1/urls` | Public in Phase 2 |
+| `GET /{shortCode}` | Public for the existing seven-character Base62 redirect |
+| `GET /api/v1/auth/me` | Valid Bearer access token |
+| Other mapped endpoints | Denied by default |
+
+Unmapped paths and normal MVC routing errors still receive their usual HTTP errors. Use the listed methods for public access. The filter chain does not grant automatic public access to HEAD, OPTIONS, or static resources.
+
 ### HTTP errors
 
 Errors use `application/problem+json` with the RFC 9457 fields and a stable `errorCode` extension.
 
 - **400** — `INVALID_URL` for rejected destinations or `MALFORMED_JSON` for missing or unreadable request bodies.
 - **400** — `INVALID_NAME`, `INVALID_EMAIL`, or `INVALID_PASSWORD` for a rejected registration field.
+- **400** — `INVALID_LOGIN_REQUEST` for missing or invalid login fields.
+- **401** — `INVALID_CREDENTIALS` for an unknown login email or incorrect password. The response is identical in both cases.
+- **401** — `AUTHENTICATION_REQUIRED` for a protected request without a token, or `INVALID_TOKEN` for an invalid, expired, or unusable token. Bearer failures carry a `WWW-Authenticate` challenge.
+- **403** — `ACCESS_DENIED` when a recognized identity requests a mapped endpoint it cannot access.
 - **404** — `URL_NOT_FOUND` for an absent seven-character code or `RESOURCE_NOT_FOUND` for an unmatched route.
 - **405** — `METHOD_NOT_ALLOWED`, with the supported methods in `Allow`.
 - **409** — `EMAIL_ALREADY_EXISTS` when the normalized email is already registered.
@@ -131,6 +164,8 @@ CREATE DATABASE linkforge_test_db OWNER linkforge_test;
 - `DB_URL` defaults to `jdbc:postgresql://localhost:5432/linkforge_db`.
 - `DB_USERNAME` and `DB_PASSWORD` are required for the packaged application.
 - `APP_BASE_URL` defaults to `http://localhost:8080`. It controls generated links and is independent of server binding or network exposure.
+- `JWT_SECRET_BASE64` is required. Supply a standard Base64-encoded key of at least 32 random bytes. Key length alone cannot establish randomness.
+- `JWT_ISSUER` defaults to `linkforge`. `JWT_AUDIENCE` defaults to `linkforge-api`. Set `JWT_ACCESS_TOKEN_TTL_SECONDS` between 60 and 3,600. Its default is 900 seconds.
 - `TEST_DB_URL`, `TEST_DB_USERNAME`, and `TEST_DB_PASSWORD` are used together when selecting a dedicated integration database. Its JDBC URL must point to the exact database name `linkforge_test_db` and use a single host without URL options. Keep the test role and database separate from development.
 
 [.env.example](.env.example) lists the variables. Spring Boot does not automatically load a standard `.env` file. Set variables in the launching shell or specify them in a local IDE run configuration.
@@ -146,6 +181,15 @@ $env:DB_URL = 'jdbc:postgresql://localhost:5432/linkforge_db'
 $env:DB_USERNAME = 'linkforge_app'
 $env:DB_PASSWORD = (Get-Credential -UserName $env:DB_USERNAME -Message 'Development database password').GetNetworkCredential().Password
 $env:APP_BASE_URL = 'http://localhost:8080'
+$jwtBytes = New-Object byte[] 32
+$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+try {
+    $rng.GetBytes($jwtBytes)
+    $env:JWT_SECRET_BASE64 = [Convert]::ToBase64String($jwtBytes)
+} finally {
+    $rng.Dispose()
+    [Array]::Clear($jwtBytes, 0, $jwtBytes.Length)
+}
 .\mvnw.cmd spring-boot:run
 ```
 
@@ -170,6 +214,7 @@ fi
 printf '\n'
 export DB_PASSWORD
 export APP_BASE_URL='http://localhost:8080'
+export JWT_SECRET_BASE64="$(openssl rand -base64 32)"
 sh ./mvnw spring-boot:run
 ```
 
@@ -177,7 +222,7 @@ sh ./mvnw spring-boot:run
 
 1. Open this directory as a Maven project. In **File > Project Structure > Project**, select JDK 21 as the Project SDK and Java 21 as the language level.
 2. In **Settings > Build, Execution, Deployment > Build Tools > Maven**, select the wrapper as Maven home. Under **Runner**, select JDK 21 for the JRE.
-3. In **Run > Edit Configurations**, create or edit an Application configuration for `com.linkforge.LinkForgeApplication`. Select the project module and JDK 21 JRE, then enter `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, and optionally `APP_BASE_URL` in **Environment variables**. Leave **Store as project file** off to keep the configuration local.
+3. In **Run > Edit Configurations**, create or edit an Application configuration for `com.linkforge.LinkForgeApplication`. Select the project module and JDK 21 JRE. Supply `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, and `JWT_SECRET_BASE64` in **Environment variables**, or launch IntelliJ from a shell with those variables set. `APP_BASE_URL` and JWT claim settings are optional. Leave **Store as project file** off to keep any local values out of the shared configuration.
 4. For a Maven test run with dedicated PostgreSQL, set `TEST_DB_*` in its own local run configuration and use JDK 21.
 
 ### Smoke check
@@ -194,6 +239,8 @@ curl.exe -i "$base/bad-code"
 ```
 
 In Postman, send the registration example as raw JSON to `http://localhost:8080/api/v1/auth/register`. Check the four public fields in the 201 response. Resend with the same email and then with different capitalization. Both should return 409. Try an invalid name, email, and short password separately, followed by malformed JSON. Check the 400 error codes and confirm the response omits sensitive values. Repeat the V1 health, URL creation, and redirect checks above.
+
+For authentication, send the login example with **Authorization > No Auth**. In a separate GET request to `/api/v1/auth/me`, choose **Authorization > Bearer Token** and paste the access token in the token field. Check the current account and `no-store`. Repeat without a token, with a changed token, and after expiration plus the 30-second clock-skew allowance. Expect 401 with a Bearer challenge. Compare incorrect-password and unknown-email login responses. Keep the token local to Postman and out of shared collections and exports.
 
 ## Automated tests
 
@@ -221,6 +268,12 @@ If the wrapper cannot use the cache or download Maven, select JDK 21 and invoke 
 ```
 
 [GitHub Actions](.github/workflows/ci.yml) uses Java 21 and a PostgreSQL 18.7 service with throwaway job credentials. Those credentials exist only to initialize and use the service container for one job. Application credentials remain private and are never needed by CI.
+
+## V2 Phase 2 verification
+
+- Windows Maven Wrapper `clean verify` passed 173 tests on Java 21.0.11, Maven 3.9.15, and PostgreSQL 18.7. This includes all 128 Phase 1 baseline tests and 45 new tests, with zero failures, errors, or skips.
+- The executable JAR passed local checks for registration, login, the protected profile, tampered and expired tokens, and public URL creation and redirection. The generated token's signature and configured expiration were verified. Startup without a signing key failed with a configuration error.
+- Both existing Flyway migrations matched their original checksums. The packaged credential settings reference environment variables. GitHub Actions is configured to generate a disposable test key and still needs a hosted run.
 
 ## V2 Phase 1 verification
 
@@ -251,8 +304,9 @@ API errors omit database diagnostics, stack traces, submitted destinations, and 
 ## Roadmap and limitations
 
 - **V1.0** implements creation, persistence, redirects, and standardized API errors. Links have no expiration, ownership, edit or delete API, or click statistics.
-- **V2 Phase 1** implements registration and secure password storage. Login, JWT authentication, authorization, and URL ownership remain planned.
+- **V2 Phase 1** implements registration and secure password storage.
+- **V2 Phase 2** implements email/password login, HS256 access tokens, and the protected current-user API. URL ownership remains planned.
 - **V3, planned** — evaluate operational monitoring and abuse controls before wider use.
 
-The explicit HTTP 409 response reveals account existence. Address account enumeration and registration abuse, including controls on repeated requests, before a public deployment. This repository is a local portfolio backend. CI runs the build and tests only.
+The explicit HTTP 409 response reveals account existence. The application has no email verification, MFA, registration or login rate limiting, refresh tokens, or immediate per-token revocation. Use HTTPS outside local development. Reusing the same signing key across restarts preserves unexpired tokens. Replacing the key invalidates tokens issued under the old key, so a deployed service needs an explicit rotation and reauthentication strategy. This is a local portfolio backend. CI runs the build and tests only.
 

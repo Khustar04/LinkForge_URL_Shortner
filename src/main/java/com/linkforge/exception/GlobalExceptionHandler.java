@@ -1,16 +1,13 @@
 package com.linkforge.exception;
 
-import java.net.URI;
 import java.sql.SQLException;
 
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
-import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
 import org.springframework.http.MediaType;
-import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
 import org.springframework.jdbc.CannotGetJdbcConnectionException;
@@ -25,6 +22,22 @@ import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExcep
 public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    @ExceptionHandler(AuthenticationFailure.class)
+    ResponseEntity<Object> authenticationFailure(AuthenticationFailure error, HttpServletRequest request) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setCacheControl("no-store");
+        return switch (error.getReason()) {
+            case INVALID_LOGIN_REQUEST ->
+                    problem(400, "INVALID_LOGIN_REQUEST", "Provide a valid email and password.", headers, request);
+            case INVALID_CREDENTIALS ->
+                    problem(401, "INVALID_CREDENTIALS", "The email or password is incorrect.", headers, request);
+            case INVALID_TOKEN -> {
+                headers.set(HttpHeaders.WWW_AUTHENTICATE, "Bearer error=\"invalid_token\"");
+                yield problem(401, "INVALID_TOKEN", "The access token is invalid or expired.", headers, request);
+            }
+        };
+    }
 
     @ExceptionHandler(RegistrationException.class)
     ResponseEntity<Object> registrationFailure(RegistrationException error, HttpServletRequest request) {
@@ -89,12 +102,7 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     private ResponseEntity<Object> problem(int status, String code, String detail, HttpHeaders headers,
             HttpServletRequest request) {
-        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatusCode.valueOf(status), detail);
-        problem.setType(URI.create("about:blank"));
-        HttpStatus standard = HttpStatus.resolve(status);
-        problem.setTitle(standard == null ? "Request failed" : standard.getReasonPhrase());
-        problem.setInstance(URI.create(request.getRequestURI()));
-        problem.setProperty("errorCode", code);
-        return ResponseEntity.status(status).headers(headers).contentType(MediaType.APPLICATION_PROBLEM_JSON).body(problem);
+        return ResponseEntity.status(status).headers(headers).contentType(MediaType.APPLICATION_PROBLEM_JSON)
+                .body(ApiProblems.create(status, code, detail, request));
     }
 }
