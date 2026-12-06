@@ -1,0 +1,93 @@
+package com.linkforge.exception;
+
+import java.net.URI;
+import java.sql.SQLException;
+
+import jakarta.servlet.http.HttpServletRequest;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
+import org.springframework.http.ProblemDetail;
+import org.springframework.http.ResponseEntity;
+import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.jdbc.CannotGetJdbcConnectionException;
+import org.springframework.web.ErrorResponse;
+import org.springframework.web.bind.annotation.ExceptionHandler;
+import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.ServletWebRequest;
+import org.springframework.web.context.request.WebRequest;
+import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+
+@RestControllerAdvice
+public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
+
+    private static final Logger LOG = LoggerFactory.getLogger(GlobalExceptionHandler.class);
+
+    @ExceptionHandler({InvalidUrlException.class, UrlNotFoundException.class, ShortCodeGenerationException.class})
+    ResponseEntity<Object> domainFailure(RuntimeException error, HttpServletRequest request) {
+        if (error instanceof InvalidUrlException) {
+            return problem(400, "INVALID_URL", error.getMessage(), HttpHeaders.EMPTY, request);
+        }
+        if (error instanceof UrlNotFoundException) {
+            return problem(404, "URL_NOT_FOUND", error.getMessage(), HttpHeaders.EMPTY, request);
+        }
+        return problem(503, "SHORT_CODE_GENERATION_FAILED", error.getMessage(), HttpHeaders.EMPTY, request);
+    }
+
+    @Override
+    protected ResponseEntity<Object> handleExceptionInternal(Exception error, Object body, HttpHeaders headers,
+            HttpStatusCode status, WebRequest request) {
+        return frameworkFailure(error, status.value(), headers, ((ServletWebRequest) request).getRequest());
+    }
+
+    private ResponseEntity<Object> frameworkFailure(Exception error, int status, HttpHeaders headers,
+            HttpServletRequest request) {
+        if (error instanceof HttpMessageNotReadableException) {
+            return problem(status, "MALFORMED_JSON", "Provide a readable JSON request body.", headers, request);
+        }
+        return switch (status) {
+            case 404 -> problem(status, "RESOURCE_NOT_FOUND", "No resource matches this path.", headers, request);
+            case 405 -> problem(status, "METHOD_NOT_ALLOWED", "This method is unavailable for this path.", headers, request);
+            case 415 -> problem(status, "UNSUPPORTED_MEDIA_TYPE", "This request content type is unsupported.", headers, request);
+            default -> {
+                if (status >= 500) {
+                    LOG.error("Framework request failure ({})", error.getClass().getSimpleName());
+                }
+                yield problem(status, status >= 500 ? "INTERNAL_ERROR" : "REQUEST_ERROR",
+                        status >= 500 ? "Unable to complete the request." : "The request could not be processed.",
+                        headers, request);
+            }
+        };
+    }
+
+    @ExceptionHandler(Exception.class)
+    ResponseEntity<Object> unexpectedFailure(Exception error, HttpServletRequest request) {
+        if (error instanceof ErrorResponse framework) {
+            return frameworkFailure(error, framework.getStatusCode().value(), framework.getHeaders(), request);
+        }
+        for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+            if (cause instanceof CannotGetJdbcConnectionException || (cause instanceof SQLException sql
+                    && sql.getSQLState() != null && sql.getSQLState().startsWith("08"))) {
+                LOG.error("Database connection unavailable ({})", cause.getClass().getSimpleName());
+                return problem(503, "DATABASE_UNAVAILABLE", "Database connection unavailable. Please try again.",
+                        HttpHeaders.EMPTY, request);
+            }
+        }
+        LOG.error("Unexpected request failure ({})", error.getClass().getSimpleName());
+        return problem(500, "INTERNAL_ERROR", "Unable to complete the request.", HttpHeaders.EMPTY, request);
+    }
+
+    private ResponseEntity<Object> problem(int status, String code, String detail, HttpHeaders headers,
+            HttpServletRequest request) {
+        ProblemDetail problem = ProblemDetail.forStatusAndDetail(HttpStatusCode.valueOf(status), detail);
+        problem.setType(URI.create("about:blank"));
+        HttpStatus standard = HttpStatus.resolve(status);
+        problem.setTitle(standard == null ? "Request failed" : standard.getReasonPhrase());
+        problem.setInstance(URI.create(request.getRequestURI()));
+        problem.setProperty("errorCode", code);
+        return ResponseEntity.status(status).headers(headers).contentType(MediaType.APPLICATION_PROBLEM_JSON).body(problem);
+    }
+}

@@ -1,0 +1,127 @@
+package com.linkforge.controller;
+
+import java.time.Instant;
+
+import com.linkforge.entity.Url;
+import com.linkforge.repository.UrlRepository;
+import com.linkforge.service.UrlService;
+import com.linkforge.util.ShortCodeGenerator;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
+import org.postgresql.util.PSQLException;
+import org.postgresql.util.ServerErrorMessage;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
+import org.springframework.context.annotation.Import;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoBean;
+import org.springframework.test.json.JsonCompareMode;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.SimpleTransactionStatus;
+
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.verifyNoInteractions;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+@WebMvcTest(controllers = UrlController.class, properties = "app.base-url=https://go.example/")
+@Import(UrlService.class)
+class UrlControllerTests {
+
+    private static final String ENDPOINT = "/api/v1/urls";
+    private static final String VALID_REQUEST = """
+            {"originalUrl":"https://example.com/blog/java"}
+            """;
+
+    @Autowired
+    private MockMvc mockMvc;
+
+    @MockitoBean
+    private UrlRepository repository;
+
+    @MockitoBean
+    private ShortCodeGenerator shortCodes;
+
+    @MockitoBean
+    private PlatformTransactionManager transactions;
+
+    @Test
+    void createsAUrlWithTheExpectedJsonAndIgnoresHostHeaders() throws Exception {
+        when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
+        when(shortCodes.generate()).thenReturn("aB7xK9p");
+        when(repository.saveAndFlush(any(Url.class))).thenAnswer(invocation -> {
+            Url url = invocation.getArgument(0);
+            ReflectionTestUtils.setField(url, "createdAt", Instant.parse("2026-12-05T06:00:00Z"));
+            return url;
+        });
+
+        mockMvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON)
+                        .header(HttpHeaders.HOST, "untrusted.example")
+                        .header("X-Forwarded-Host", "forwarded.example")
+                        .content(VALID_REQUEST))
+                .andExpect(status().isCreated())
+                .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_JSON))
+                .andExpect(content().json("""
+                        {
+                            "originalUrl": "https://example.com/blog/java",
+                            "shortCode": "aB7xK9p",
+                            "shortUrl": "https://go.example/aB7xK9p",
+                            "createdAt": "2026-12-05T06:00:00Z"
+                        }
+                        """, JsonCompareMode.STRICT));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "{}", "{\"originalUrl\":null}", "{\"originalUrl\":\"\"}", "{\"originalUrl\":\"   \"}",
+            "{\"originalUrl\":\"javascript:alert(1)\"}", "{\"originalUrl\":\"https:/example.com\"}"
+    })
+    void rejectsInvalidRequests(String body) throws Exception {
+        mockMvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_URL"));
+        verifyNoInteractions(shortCodes, repository, transactions);
+    }
+
+    @Test
+    void malformedJsonDoesNotReachPersistence() throws Exception {
+        mockMvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON).content("{\"originalUrl\":"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("MALFORMED_JSON"));
+        verifyNoInteractions(shortCodes, repository, transactions);
+    }
+
+    @Test
+    void rejectsExcessivelyLongUrls() throws Exception {
+        String body = "{\"originalUrl\":\"https://example.com/" + "a".repeat(2048) + "\"}";
+
+        mockMvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON).content(body))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_URL"));
+        verifyNoInteractions(shortCodes, repository, transactions);
+    }
+
+    @Test
+    void exhaustedCollisionsReturnServiceUnavailableWithASafeMessage() throws Exception {
+        when(transactions.getTransaction(any())).thenAnswer(invocation -> new SimpleTransactionStatus());
+        when(shortCodes.generate()).thenReturn("retry01", "retry02", "retry03", "retry04", "retry05");
+        ServerErrorMessage details = mock(ServerErrorMessage.class);
+        when(details.getSQLState()).thenReturn("23505");
+        when(details.getConstraint()).thenReturn("urls_short_code_key");
+        var collision = new DataIntegrityViolationException("Database detail", new PSQLException(details));
+        when(repository.saveAndFlush(any(Url.class))).thenThrow(collision);
+
+        mockMvc.perform(post(ENDPOINT).contentType(MediaType.APPLICATION_JSON).content(VALID_REQUEST))
+                .andExpect(status().isServiceUnavailable())
+                .andExpect(jsonPath("$.detail").value("Could not allocate a short code. Please try again."));
+    }
+}

@@ -1,0 +1,225 @@
+# LinkForge
+
+**V1.0 Basic URL Shortener**
+
+LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQL and gives each one a short link. Following a short link returns a temporary redirect to the original destination.
+
+## Features and stack
+
+- Create short links with seven-character, case-sensitive Base62 codes.
+- Persist links in PostgreSQL and resolve them with HTTP `302 Found` and `Cache-Control: no-store`.
+- Validate destinations and return RFC 9457 ProblemDetail responses with stable error codes.
+- Generate short URLs from a configured base URL and expose a simple health endpoint.
+
+Built with Java 21, Spring Boot 4.1.3, Spring MVC, Spring Data JPA, Hibernate, Flyway, and PostgreSQL 18.7. The Maven Wrapper 3.3.4 uses Maven 3.9.15. Tests use JUnit, Mockito, MockMvc, and PostgreSQL through a dedicated database or Testcontainers.
+
+## Architecture and storage
+
+Controllers map HTTP requests and responses. `UrlService` validates destinations, coordinates inserts and resolves codes. `UrlRepository` uses Spring Data JPA to access PostgreSQL. The centralized exception handler maps domain, framework, and database errors to ProblemDetail. See the [architecture diagrams](docs/architecture.md).
+
+The `urls` table stores a generated `BIGINT` primary key, a required `TEXT` destination, a required unique `VARCHAR(16)` short code with PostgreSQL's `C` collation, and a required `TIMESTAMPTZ` creation time. Flyway applies the schema and Hibernate validates it at startup. The service currently issues only seven-character codes.
+
+For each candidate, `SecureRandom.nextInt(62)` selects one of 62 digits or letters for each of the seven positions. There are 62⁷ possible codes. Concurrent requests can still pick the same code, so the PostgreSQL unique constraint decides which insert succeeds. Each `saveAndFlush` runs in a fresh `REQUIRES_NEW` transaction. If PostgreSQL rejects the code with SQLSTATE `23505` on `urls_short_code_key`, that attempt rolls back before the service tries again. The limit is five total attempts. Repeated submissions for the same destination create separate links.
+
+A redirect performs a case-sensitive lookup and preserves the destination's path, query, percent escapes, and fragment. The temporary status and `no-store` instruct clients and caches to check LinkForge again on later requests.
+
+## API
+
+### Health
+
+`GET /api/v1/health` returns `200 OK` and the following body. This endpoint confirms the application is responding.
+
+```
+{"application":"LinkForge","status":"UP","version":"1.0"}
+```
+
+### Create a short URL
+
+`POST /api/v1/urls` accepts `Content-Type: application/json`.
+
+```json
+{"originalUrl":"https://example.com/a%2Fb?q=a%2Bb&lang=en#part"}
+```
+
+A successful response returns `201 Created`. The short code and timestamp below are examples.
+
+```json
+{
+  "originalUrl": "https://example.com/a%2Fb?q=a%2Bb&lang=en#part",
+  "shortCode": "aB7xK9p",
+  "shortUrl": "http://localhost:8080/aB7xK9p",
+  "createdAt": "2026-12-06T08:00:00Z"
+}
+```
+
+The destination must be an absolute HTTP or HTTPS URL of up to 2,048 characters. URL user information and unsafe control characters are rejected. LinkForge stores the destination as submitted.
+
+### Resolve a short URL
+
+`GET /{shortCode}` returns `302 Found` with the original destination in `Location`, `Cache-Control: no-store`, and an empty body. Codes are case-sensitive. A browser follows the redirect automatically. Use `curl -i` without `-L` to inspect the first response.
+
+### HTTP errors
+
+Errors use `application/problem+json` with the RFC 9457 fields and a stable `errorCode` extension.
+
+- **400** — `INVALID_URL` for rejected destinations or `MALFORMED_JSON` for missing or unreadable request bodies.
+- **404** — `URL_NOT_FOUND` for an absent seven-character code or `RESOURCE_NOT_FOUND` for an unmatched route.
+- **405** — `METHOD_NOT_ALLOWED`, with the supported methods in `Allow`.
+- **415** — `UNSUPPORTED_MEDIA_TYPE` for an unsupported request content type.
+- **Other MVC client errors** — `REQUEST_ERROR`, including HTTP 406.
+- **503** — `SHORT_CODE_GENERATION_FAILED` after five collisions or `DATABASE_UNAVAILABLE` for a JDBC connection failure.
+- **500** — `INTERNAL_ERROR` for unexpected failures, including an invalid stored destination.
+
+```json
+{
+  "type": "about:blank",
+  "title": "Not Found",
+  "status": 404,
+  "detail": "No URL exists for this short code.",
+  "instance": "/NoRow42",
+  "errorCode": "URL_NOT_FOUND"
+}
+```
+
+## Local setup
+
+Use JDK 21 and PostgreSQL 18.7. The wrapper can download the pinned Maven distribution on first use. Run the commands below from the directory containing `pom.xml`.
+
+### Create development and test databases
+
+Connect with a PostgreSQL administrator account using `psql -h localhost -p 5432 -U postgres -d postgres -W`. On Windows, the executable is typically at `C:\Program Files\PostgreSQL\18\bin\psql.exe`.
+
+Run the following in `psql` for a new local setup. The two `\password` commands prompt for separate passwords. Create the test role and database only if you intend to run integration tests without Docker.
+
+```sql
+CREATE ROLE linkforge_app LOGIN;
+\password linkforge_app
+CREATE DATABASE linkforge_db OWNER linkforge_app;
+
+CREATE ROLE linkforge_test LOGIN;
+\password linkforge_test
+CREATE DATABASE linkforge_test_db OWNER linkforge_test;
+```
+
+### Environment variables
+
+- `DB_URL` defaults to `jdbc:postgresql://localhost:5432/linkforge_db`.
+- `DB_USERNAME` and `DB_PASSWORD` are required for the packaged application.
+- `APP_BASE_URL` defaults to `http://localhost:8080`. It controls generated links and is independent of server binding or network exposure.
+- `TEST_DB_URL`, `TEST_DB_USERNAME`, and `TEST_DB_PASSWORD` are used together when selecting a dedicated integration database. Its JDBC URL must point to the exact database name `linkforge_test_db` and use a single host without URL options. Keep the test role and database separate from development.
+
+[.env.example](.env.example) lists the variables. Spring Boot does not automatically load a standard `.env` file. Set variables in the launching shell or specify them in a local IDE run configuration.
+
+### Windows PowerShell
+
+```powershell
+$env:JAVA_HOME = 'C:\path\to\jdk-21'
+$env:Path = "$env:JAVA_HOME\bin;$env:Path"
+.\mvnw.cmd -version
+
+$env:DB_URL = 'jdbc:postgresql://localhost:5432/linkforge_db'
+$env:DB_USERNAME = 'linkforge_app'
+$env:DB_PASSWORD = (Get-Credential -UserName $env:DB_USERNAME -Message 'Development database password').GetNetworkCredential().Password
+$env:APP_BASE_URL = 'http://localhost:8080'
+.\mvnw.cmd spring-boot:run
+```
+
+To run the JAR after verification, use `java -jar target/linkforge-1.0.0.jar` in the same shell. Use Ctrl+C to stop the application. A localhost address is reachable from the machine that opens it.
+
+### Linux and macOS
+
+Set `JAVA_HOME` to your JDK 21 directory and run these commands from Bash or Zsh. Using `sh ./mvnw` also works if the executable bit was lost in a Windows copy.
+
+```sh
+export JAVA_HOME='/path/to/jdk-21'
+export PATH="$JAVA_HOME/bin:$PATH"
+sh ./mvnw -version
+
+export DB_URL='jdbc:postgresql://localhost:5432/linkforge_db'
+export DB_USERNAME='linkforge_app'
+if [ -n "${ZSH_VERSION-}" ]; then
+  read -rs 'DB_PASSWORD?Development database password: '
+else
+  read -rs -p 'Development database password: ' DB_PASSWORD
+fi
+printf '\n'
+export DB_PASSWORD
+export APP_BASE_URL='http://localhost:8080'
+sh ./mvnw spring-boot:run
+```
+
+### IntelliJ IDEA
+
+1. Open this directory as a Maven project. In **File > Project Structure > Project**, select JDK 21 as the Project SDK and Java 21 as the language level.
+2. In **Settings > Build, Execution, Deployment > Build Tools > Maven**, select the wrapper as Maven home. Under **Runner**, select JDK 21 for the JRE.
+3. In **Run > Edit Configurations**, create or edit an Application configuration for `com.linkforge.LinkForgeApplication`. Select the project module and JDK 21 JRE, then enter `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, and optionally `APP_BASE_URL` in **Environment variables**. Leave **Store as project file** off to keep the configuration local.
+4. For a Maven test run with dedicated PostgreSQL, set `TEST_DB_*` in its own local run configuration and use JDK 21.
+
+### Smoke check
+
+From another terminal on Windows, while the application is running:
+
+```powershell
+$base = 'http://localhost:8080'
+curl.exe -i "$base/api/v1/health"
+$body = @{ originalUrl = 'https://example.com/a%2Fb?q=a%2Bb&lang=en#part' } | ConvertTo-Json
+$link = Invoke-RestMethod -Uri "$base/api/v1/urls" -Method Post -ContentType 'application/json' -Body $body
+curl.exe -i "$base/$($link.shortCode)"
+curl.exe -i "$base/bad-code"
+```
+
+## Automated tests
+
+With all `TEST_DB_*` variables absent, integration tests use Docker and a disposable Testcontainers PostgreSQL 18.7 server. Without Docker, explicitly set all three variables for a dedicated PostgreSQL database.
+
+```powershell
+$env:TEST_DB_URL = 'jdbc:postgresql://localhost:5432/linkforge_test_db'
+$env:TEST_DB_USERNAME = 'linkforge_test'
+$env:TEST_DB_PASSWORD = (Get-Credential -UserName $env:TEST_DB_USERNAME -Message 'Test database password').GetNetworkCredential().Password
+.\mvnw.cmd -B clean verify
+```
+
+On Linux or macOS, export the corresponding variables and use `sh ./mvnw -B clean verify`. Unit and MVC tests can run independently without PostgreSQL or Docker.
+
+```powershell
+.\mvnw.cmd '-Dtest=PostgresTestDatabaseTests,ShortCodeGeneratorTests,UrlServiceTests,UrlControllerTests,HealthControllerTests,RedirectControllerTests,GlobalExceptionHandlerTests' test
+```
+
+Integration tests apply Flyway and validate the JPA schema. Repository tests roll back their writes. Tests that exercise committed transactions or real HTTP requests clean up by their own unique destination values. Keep the dedicated test database exclusive to the suite during verification.
+
+If the wrapper cannot use the cache or download Maven, select JDK 21 and invoke an existing Maven 3.9.15 installation or the exact `bin\mvn.cmd` from a trusted cached 3.9.15 distribution:
+
+```powershell
+& 'C:\path\to\apache-maven-3.9.15\bin\mvn.cmd' -B clean verify
+```
+
+[GitHub Actions](.github/workflows/ci.yml) uses Java 21 and a PostgreSQL 18.7 service with throwaway job credentials. Those credentials exist only to initialize and use the service container for one job. Application credentials remain private and are never needed by CI.
+
+## Verification
+
+- Windows wrapper version check and `clean verify` passed with Java 21.0.11, Maven 3.9.15, and a dedicated PostgreSQL 18.7 test database. All 91 tests passed, including the original 86. There were zero failures, errors, or skipped tests. The 76 unit and MVC cases, including database-selection unit tests, also passed with all database variables unset.
+- The suite covered real PostgreSQL uniqueness, independent retry transactions, concurrent creation, redirect and error handling, and database selection. A seeded unrelated row survived cleanup and the separate development database was untouched by the suite.
+- The executable and original JARs were inspected after the clean build. Application files contain credential placeholders, and missing credentials produced clear startup errors.
+- The packaged app returned 200 for health, 201 for creation, and 302 for redirection with the exact destination and `no-store`. Live error checks returned 400, 404, and a generic 500 for invalid stored data. A PostgreSQL query confirmed persistence, and both temporary processes were stopped.
+- Mockito uses JVM startup instrumentation in Maven. The dynamic attachment warning did not recur. The JVM still emitted a non-blocking class data sharing warning.
+- Phase 4 recorded 10 manual checks and Phase 5 recorded 13. Those counts are the prior baseline. GitHub Actions and the Docker Testcontainers path are pending execution. The Unix wrapper passed a syntax check on Windows.
+
+## Credential exposure and rotation
+
+Previous copies of `src/main/resources/application.properties`, `target/classes/application.properties`, `target/linkforge-1.0.0.jar`, and `target/linkforge-1.0.0.jar.original` contained literal values for `spring.datasource.username` and `spring.datasource.password`. Treat the old password as exposed. Rotation is a manual release requirement.
+
+1. Connect to the existing PostgreSQL server in an authorized `psql` session as the app role or an administrator. Confirm the target role and server.
+2. Run `\password linkforge_app` for the example role, or substitute the actual affected role name. Enter a new unique password at the prompts. If the password was reused, rotate it where it was reused.
+3. Update `DB_PASSWORD` in the shell or local IntelliJ configuration and restart LinkForge. Update any separately rotated test role through `TEST_DB_PASSWORD`. Confirm the new login and run the smoke check.
+4. Remove only obsolete LinkForge JAR copies and compiled configuration files that still contain the old value. `clean verify` replaces generated copies under the project’s `target/`. Check backups, exported JARs, or other clones separately and review their Git history if available.
+
+API errors omit database diagnostics, stack traces, submitted destinations, and query parameters. Store credentials outside version control and use dedicated roles. Requests to destinations are made by the redirect client. LinkForge allows arbitrary valid HTTP and HTTPS destinations, so a public deployment would need abuse controls. The health response is a simple application status response and does not actively probe database availability.
+
+## Roadmap and limitations
+
+- **V1.0** implements creation, persistence, redirects, and standardized API errors. Links have no expiration, ownership, edit or delete API, or click statistics.
+- **V2, planned** — scoped link management and expiration, with compatibility tests for V1.
+- **V3, planned** — evaluate operational monitoring and abuse controls before wider use.
+
+This repository is a local portfolio backend. CI runs the build and tests only.
+
