@@ -5,6 +5,8 @@ import java.util.Optional;
 
 import com.linkforge.dto.CreateUrlResponse;
 import com.linkforge.entity.Url;
+import com.linkforge.entity.User;
+import com.linkforge.exception.AuthenticationFailure;
 import com.linkforge.exception.InvalidUrlException;
 import com.linkforge.exception.ShortCodeGenerationException;
 import com.linkforge.exception.UrlNotFoundException;
@@ -34,6 +36,7 @@ import org.springframework.transaction.support.SimpleTransactionStatus;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.times;
@@ -44,6 +47,8 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class UrlServiceTests {
 
+    private static final long OWNER_ID = 42;
+    private final User owner = new User("Owner Fixture", "owner@example.test", "hash-fixture");
     private static final String ORIGINAL_URL = "https://example.com/blog/java%20tips?q=url%2Bjava#links";
     private static final Instant CREATED_AT = Instant.parse("2026-12-05T06:00:00Z");
 
@@ -54,13 +59,16 @@ class UrlServiceTests {
     private ShortCodeGenerator shortCodes;
 
     @Mock
+    private CurrentAccountService accounts;
+
+    @Mock
     private PlatformTransactionManager transactions;
 
     private UrlService service;
 
     @BeforeEach
     void createService() {
-        service = new UrlService(repository, shortCodes, transactions, "https://links.example/prefix/");
+        service = new UrlService(repository, shortCodes, accounts, transactions, "https://links.example/prefix/");
     }
 
     @Test
@@ -68,7 +76,7 @@ class UrlServiceTests {
         when(shortCodes.generate()).thenReturn("aB7xK9p");
         stubSuccessfulInsert();
 
-        assertThat(service.create(ORIGINAL_URL)).isEqualTo(new CreateUrlResponse(
+        assertThat(service.create(OWNER_ID, ORIGINAL_URL)).isEqualTo(new CreateUrlResponse(
                 ORIGINAL_URL, "aB7xK9p", "https://links.example/prefix/aB7xK9p", CREATED_AT));
     }
 
@@ -82,7 +90,7 @@ class UrlServiceTests {
             "https://example.com/?q=%0A", "https://example.com/#%C2%85"
     })
     void rejectsInvalidDestinationsBeforeGeneratingOrPersisting(String originalUrl) {
-        assertThatThrownBy(() -> service.create(originalUrl))
+        assertThatThrownBy(() -> service.create(OWNER_ID, originalUrl))
                 .isInstanceOf(InvalidUrlException.class);
 
         verifyNoInteractions(shortCodes, repository, transactions);
@@ -92,20 +100,20 @@ class UrlServiceTests {
     void acceptsTheLengthLimitAndRejectsOneCharacterMore() {
         String prefix = "http://example.com/";
         String longestValidUrl = prefix + "a".repeat(2048 - prefix.length());
-        assertThatThrownBy(() -> service.create(longestValidUrl + "a"))
+        assertThatThrownBy(() -> service.create(OWNER_ID, longestValidUrl + "a"))
                 .isInstanceOf(InvalidUrlException.class);
         verifyNoInteractions(shortCodes, repository, transactions);
 
         when(shortCodes.generate()).thenReturn("aB7xK9p");
         stubSuccessfulInsert();
-        assertThat(service.create(longestValidUrl).originalUrl()).isEqualTo(longestValidUrl);
+        assertThat(service.create(OWNER_ID, longestValidUrl).originalUrl()).isEqualTo(longestValidUrl);
     }
 
     @ParameterizedTest
     @ValueSource(strings = {"/", "ftp://links.example", "https://user@links.example",
             "https://links.example?query=1", "https://links.example#anchor"})
     void rejectsInvalidBaseUrls(String baseUrl) {
-        assertThatThrownBy(() -> new UrlService(repository, shortCodes, transactions, baseUrl))
+        assertThatThrownBy(() -> new UrlService(repository, shortCodes, accounts, transactions, baseUrl))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("app.base-url");
     }
@@ -116,35 +124,42 @@ class UrlServiceTests {
         var successfulTransaction = new SimpleTransactionStatus();
         when(transactions.getTransaction(any())).thenReturn(failedTransaction, successfulTransaction);
         when(shortCodes.generate()).thenReturn("aB7xK9p", "zY9xW8v");
+        when(accounts.reference(OWNER_ID)).thenReturn(owner);
         DataIntegrityViolationException collision = constraintFailure("23505", "urls_short_code_key");
         when(repository.saveAndFlush(any(Url.class)))
                 .thenThrow(collision)
                 .thenAnswer(invocation -> persisted(invocation.getArgument(0)));
 
-        assertThat(service.create(ORIGINAL_URL).shortCode()).isEqualTo("zY9xW8v");
+        assertThat(service.create(OWNER_ID, ORIGINAL_URL).shortCode()).isEqualTo("zY9xW8v");
 
         var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
         var url = ArgumentCaptor.forClass(Url.class);
-        InOrder calls = inOrder(transactions, repository);
+        InOrder calls = inOrder(accounts, transactions, repository);
+        calls.verify(accounts).requireExisting(OWNER_ID);
         calls.verify(transactions).getTransaction(definition.capture());
+        calls.verify(accounts).reference(OWNER_ID);
         calls.verify(repository).saveAndFlush(url.capture());
         calls.verify(transactions).rollback(failedTransaction);
         calls.verify(transactions).getTransaction(definition.capture());
+        calls.verify(accounts).reference(OWNER_ID);
         calls.verify(repository).saveAndFlush(url.capture());
         calls.verify(transactions).commit(successfulTransaction);
         assertThat(definition.getAllValues()).allSatisfy(transaction ->
                 assertThat(transaction.getPropagationBehavior()).isEqualTo(TransactionDefinition.PROPAGATION_REQUIRES_NEW));
         assertThat(url.getAllValues()).extracting(Url::getShortCode).containsExactly("aB7xK9p", "zY9xW8v");
+        assertThat(url.getAllValues()).allSatisfy(link ->
+                assertThat(ReflectionTestUtils.getField(link, "owner")).isSameAs(owner));
     }
 
     @Test
     void stopsAfterFiveCollisions() {
+        when(accounts.reference(OWNER_ID)).thenReturn(owner);
         when(transactions.getTransaction(any())).thenAnswer(invocation -> new SimpleTransactionStatus());
         when(shortCodes.generate()).thenReturn("retry01", "retry02", "retry03", "retry04", "retry05");
         DataIntegrityViolationException collision = constraintFailure("23505", "urls_short_code_key");
         when(repository.saveAndFlush(any(Url.class))).thenThrow(collision);
 
-        assertThatThrownBy(() -> service.create(ORIGINAL_URL))
+        assertThatThrownBy(() -> service.create(OWNER_ID, ORIGINAL_URL))
                 .isInstanceOf(ShortCodeGenerationException.class)
                 .hasMessage("Could not allocate a short code. Please try again.");
         verify(shortCodes, times(5)).generate();
@@ -153,14 +168,15 @@ class UrlServiceTests {
     }
 
     @ParameterizedTest
-    @CsvSource({"23505, urls_pkey", "23502, urls_short_code_key"})
+    @CsvSource({"23505, urls_pkey", "23502, urls_short_code_key", "23503, urls_user_id_fkey"})
     void doesNotRetryAnUnrelatedConstraintOrSqlState(String state, String constraint) {
+        when(accounts.reference(OWNER_ID)).thenReturn(owner);
         when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         when(shortCodes.generate()).thenReturn("aB7xK9p");
         DataIntegrityViolationException failure = constraintFailure(state, constraint);
         when(repository.saveAndFlush(any(Url.class))).thenThrow(failure);
 
-        assertThatThrownBy(() -> service.create(ORIGINAL_URL)).isSameAs(failure);
+        assertThatThrownBy(() -> service.create(OWNER_ID, ORIGINAL_URL)).isSameAs(failure);
         verify(shortCodes).generate();
         verify(repository).saveAndFlush(any(Url.class));
     }
@@ -171,7 +187,7 @@ class UrlServiceTests {
         var failure = new DataAccessResourceFailureException("Database unavailable");
         when(transactions.getTransaction(any())).thenThrow(failure);
 
-        assertThatThrownBy(() -> service.create(ORIGINAL_URL)).isSameAs(failure);
+        assertThatThrownBy(() -> service.create(OWNER_ID, ORIGINAL_URL)).isSameAs(failure);
         verify(shortCodes).generate();
         verifyNoInteractions(repository);
     }
@@ -208,8 +224,18 @@ class UrlServiceTests {
     }
 
     private void stubSuccessfulInsert() {
+        when(accounts.reference(OWNER_ID)).thenReturn(owner);
         when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         when(repository.saveAndFlush(any(Url.class))).thenAnswer(invocation -> persisted(invocation.getArgument(0)));
+    }
+
+    @Test
+    void rejectsMissingAccountBeforeGeneratingOrWriting() {
+        var missing = new AuthenticationFailure(AuthenticationFailure.Reason.INVALID_TOKEN);
+        doThrow(missing).when(accounts).requireExisting(OWNER_ID);
+
+        assertThatThrownBy(() -> service.create(OWNER_ID, ORIGINAL_URL)).isSameAs(missing);
+        verifyNoInteractions(shortCodes, repository, transactions);
     }
 
     private static Url persisted(Url url) {

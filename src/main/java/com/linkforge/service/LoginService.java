@@ -6,7 +6,6 @@ import com.linkforge.dto.LoginResponse;
 import com.linkforge.exception.AuthenticationFailure;
 import com.linkforge.exception.AuthenticationFailure.Reason;
 import com.linkforge.exception.RegistrationException;
-import com.linkforge.repository.UserRepository;
 import com.linkforge.security.AccessTokenService;
 import com.linkforge.security.AccountPrincipal;
 import org.springframework.security.authentication.AuthenticationManager;
@@ -19,12 +18,12 @@ public class LoginService {
 
     private final AuthenticationManager authentication;
     private final AccessTokenService tokens;
-    private final UserRepository users;
+    private final CurrentAccountService accounts;
 
-    public LoginService(AuthenticationManager authentication, AccessTokenService tokens, UserRepository users) {
+    public LoginService(AuthenticationManager authentication, AccessTokenService tokens, CurrentAccountService accounts) {
         this.authentication = authentication;
         this.tokens = tokens;
-        this.users = users;
+        this.accounts = accounts;
     }
 
     public LoginResponse login(LoginRequest request) {
@@ -49,7 +48,7 @@ public class LoginService {
     }
 
     public CurrentUserResponse currentUser(long userId) {
-        var user = users.findById(userId).orElseThrow(() -> new AuthenticationFailure(Reason.INVALID_TOKEN));
+        var user = accounts.requireUser(userId);
         return new CurrentUserResponse(user.getId(), user.getName(), user.getEmail(), user.getCreatedAt());
     }
 }

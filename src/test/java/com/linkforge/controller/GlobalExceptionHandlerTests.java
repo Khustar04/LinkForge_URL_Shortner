@@ -7,12 +7,15 @@ import com.linkforge.exception.ShortCodeGenerationException;
 import com.linkforge.exception.UrlNotFoundException;
 import com.linkforge.service.UrlService;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.webmvc.test.autoconfigure.WebMvcTest;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.http.MediaType;
+import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.oauth2.jwt.JwtDecoder;
 import org.springframework.test.context.bean.override.mockito.MockitoBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
@@ -39,9 +42,18 @@ class GlobalExceptionHandlerTests {
     @MockitoBean
     private UrlService service;
 
+    @Autowired
+    private JwtDecoder decoder;
+
+    @BeforeEach
+    void authenticateFixture() {
+        when(decoder.decode("fixture-token")).thenReturn(Jwt.withTokenValue("fixture-token")
+                .header("alg", "HS256").subject("42").build());
+    }
+
     @Test
     void invalidDestination() throws Exception {
-        when(service.create(PRIVATE)).thenThrow(new InvalidUrlException());
+        when(service.create(42L, PRIVATE)).thenThrow(new InvalidUrlException());
         problem(post(PATH).contentType(MediaType.APPLICATION_JSON).content("{\"originalUrl\":\"private-marker\"}"),
                 PATH, 400, "INVALID_URL");
     }
@@ -65,7 +77,9 @@ class GlobalExceptionHandlerTests {
 
     @Test
     void methodNotAllowed() throws Exception {
-        problem(get(PATH), PATH, 405, "METHOD_NOT_ALLOWED").andExpect(header().string("Allow", containsString("POST")));
+        problem(put(PATH), PATH, 405, "METHOD_NOT_ALLOWED")
+                .andExpect(header().string("Allow", containsString("POST")))
+                .andExpect(header().string("Allow", containsString("GET")));
     }
 
     @Test
@@ -81,7 +95,7 @@ class GlobalExceptionHandlerTests {
 
     @Test
     void exhaustedRetries() throws Exception {
-        when(service.create("https://example.com")).thenThrow(new ShortCodeGenerationException());
+        when(service.create(42L, "https://example.com")).thenThrow(new ShortCodeGenerationException());
         problem(post(PATH).contentType(MediaType.APPLICATION_JSON).content("{\"originalUrl\":\"https://example.com\"}"),
                 PATH, 503, "SHORT_CODE_GENERATION_FAILED");
     }
@@ -108,6 +122,9 @@ class GlobalExceptionHandlerTests {
 
     private ResultActions problem(MockHttpServletRequestBuilder request, String path, int status, String code)
             throws Exception {
+        if (PATH.equals(path)) {
+            request.header("Authorization", "Bearer fixture-token");
+        }
         return mvc.perform(request.queryParam("token", PRIVATE))
                 .andExpect(status().is(status))
                 .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))

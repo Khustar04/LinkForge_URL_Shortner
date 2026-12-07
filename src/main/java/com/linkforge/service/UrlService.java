@@ -3,7 +3,9 @@ package com.linkforge.service;
 import java.net.URI;
 
 import com.linkforge.dto.CreateUrlResponse;
+import com.linkforge.dto.UrlPageResponse;
 import com.linkforge.entity.Url;
+import com.linkforge.exception.InvalidPaginationException;
 import com.linkforge.exception.InvalidUrlException;
 import com.linkforge.exception.ShortCodeGenerationException;
 import com.linkforge.exception.UrlNotFoundException;
@@ -13,9 +15,11 @@ import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
@@ -24,22 +28,29 @@ public class UrlService {
     private static final int MAX_URL_LENGTH = 2048;
     private static final int MAX_INSERT_ATTEMPTS = 5;
     private static final String SHORT_CODE_CONSTRAINT = "urls_short_code_key";
+    private static final int DEFAULT_PAGE_SIZE = 20;
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final int MAX_PAGE_NUMBER = 10_000;
 
     private final UrlRepository repository;
     private final ShortCodeGenerator shortCodes;
+    private final CurrentAccountService accounts;
     private final TransactionTemplate insertTransaction;
     private final String baseUrl;
 
     public UrlService(UrlRepository repository, ShortCodeGenerator shortCodes,
-                      PlatformTransactionManager transactionManager, @Value("${app.base-url}") String baseUrl) {
+                      CurrentAccountService accounts, PlatformTransactionManager transactionManager,
+                      @Value("${app.base-url}") String baseUrl) {
         this.repository = repository;
         this.shortCodes = shortCodes;
+        this.accounts = accounts;
         this.insertTransaction = new TransactionTemplate(transactionManager);
         this.insertTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.baseUrl = normalizeBaseUrl(baseUrl);
     }
 
-    public CreateUrlResponse create(String originalUrl) {
+    public CreateUrlResponse create(long ownerId, String originalUrl) {
+        accounts.requireExisting(ownerId);
         try {
             validateOriginalUrl(originalUrl);
         } catch (IllegalArgumentException exception) {
@@ -50,7 +61,8 @@ public class UrlService {
             String shortCode = shortCodes.generate();
             Url saved;
             try {
-                saved = insertTransaction.execute(status -> repository.saveAndFlush(new Url(originalUrl, shortCode)));
+                saved = insertTransaction.execute(status ->
+                        repository.saveAndFlush(new Url(originalUrl, shortCode, accounts.reference(ownerId))));
             } catch (DataIntegrityViolationException exception) {
                 if (!isShortCodeCollision(exception)) {
                     throw exception;
@@ -58,12 +70,51 @@ public class UrlService {
                 continue;
             }
 
-            return new CreateUrlResponse(
-                    saved.getOriginalUrl(), saved.getShortCode(),
-                    baseUrl + "/" + saved.getShortCode(), saved.getCreatedAt());
+            return metadata(saved);
         }
 
         throw new ShortCodeGenerationException();
+    }
+
+    @Transactional(readOnly = true)
+    public UrlPageResponse listOwned(long ownerId, String page, String size) {
+        accounts.requireExisting(ownerId);
+        int pageNumber = pageValue(page, 0, 0, MAX_PAGE_NUMBER);
+        int pageSize = pageValue(size, DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE);
+        var links = repository.findAllByOwner_IdOrderByCreatedAtDescIdDesc(ownerId,
+                PageRequest.of(pageNumber, pageSize));
+        return new UrlPageResponse(links.map(this::metadata).getContent(), pageNumber, pageSize,
+                links.getTotalElements(), links.getTotalPages());
+    }
+
+    @Transactional(readOnly = true)
+    public CreateUrlResponse getOwned(long ownerId, String shortCode) {
+        accounts.requireExisting(ownerId);
+        return repository.findByShortCodeAndOwner_Id(shortCode, ownerId)
+                .map(this::metadata).orElseThrow(UrlNotFoundException::new);
+    }
+
+    private CreateUrlResponse metadata(Url url) {
+        return new CreateUrlResponse(url.getOriginalUrl(), url.getShortCode(),
+                baseUrl + "/" + url.getShortCode(), url.getCreatedAt());
+    }
+
+    private static int pageValue(String input, int defaultValue, int minimum, int maximum) {
+        if (input == null) {
+            return defaultValue;
+        }
+        if (!input.matches("[0-9]+")) {
+            throw new InvalidPaginationException();
+        }
+        try {
+            int value = Integer.parseInt(input);
+            if (value >= minimum && value <= maximum) {
+                return value;
+            }
+        } catch (NumberFormatException ignored) {
+            // Oversized decimal input is also an invalid page request.
+        }
+        throw new InvalidPaginationException();
     }
 
     public URI resolveOriginalUrl(String shortCode) {

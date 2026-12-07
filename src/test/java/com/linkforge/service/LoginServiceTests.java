@@ -4,7 +4,6 @@ import com.linkforge.dto.LoginRequest;
 import com.linkforge.dto.LoginResponse;
 import com.linkforge.exception.AuthenticationFailure;
 import com.linkforge.exception.AuthenticationFailure.Reason;
-import com.linkforge.repository.UserRepository;
 import com.linkforge.security.AccessTokenService;
 import com.linkforge.security.AccountPrincipal;
 import org.junit.jupiter.api.BeforeEach;
@@ -37,13 +36,13 @@ class LoginServiceTests {
     private AccessTokenService tokens;
 
     @Mock
-    private UserRepository users;
+    private CurrentAccountService accounts;
 
     private LoginService service;
 
     @BeforeEach
     void setup() {
-        service = new LoginService(authentication, tokens, users);
+        service = new LoginService(authentication, tokens, accounts);
     }
 
     @Test
@@ -59,7 +58,7 @@ class LoginServiceTests {
         var response = new LoginResponse("test-token-fixture", "Bearer", 900);
         when(tokens.issue(42)).thenReturn(response);
         assertThat(service.login(new LoginRequest(" PERSON@EXAMPLE.TEST ", submittedPassword))).isSameAs(response);
-        verifyNoInteractions(users);
+        verifyNoInteractions(accounts);
     }
 
     @ParameterizedTest
@@ -67,7 +66,7 @@ class LoginServiceTests {
     @ValueSource(strings = {"malformed", "a@bad-domain"})
     void rejectsInvalidEmail(String email) {
         assertFailure(new LoginRequest(email, "password-fixture"), Reason.INVALID_LOGIN_REQUEST);
-        verifyNoInteractions(authentication, tokens, users);
+        verifyNoInteractions(authentication, tokens, accounts);
     }
 
     @ParameterizedTest(name = "invalid password input {index}")
@@ -75,14 +74,14 @@ class LoginServiceTests {
     @ValueSource(strings = {"🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂🙂a"})
     void rejectsMissingOrOverlongPassword(String password) {
         assertFailure(new LoginRequest("person@example.test", password), Reason.INVALID_LOGIN_REQUEST);
-        verifyNoInteractions(authentication, tokens, users);
+        verifyNoInteractions(authentication, tokens, accounts);
     }
 
     @Test
     void badCredentialsNeverIssueAToken() {
         when(authentication.authenticate(any())).thenThrow(new BadCredentialsException("internal"));
         assertFailure(new LoginRequest("person@example.test", "short but well formed"), Reason.INVALID_CREDENTIALS);
-        verifyNoInteractions(tokens, users);
+        verifyNoInteractions(tokens, accounts);
     }
 
     @Test
@@ -92,7 +91,7 @@ class LoginServiceTests {
         when(authentication.authenticate(any())).thenThrow(failure);
         assertThatThrownBy(() -> service.login(new LoginRequest("person@example.test", "password-fixture")))
                 .isSameAs(failure);
-        verifyNoInteractions(tokens, users);
+        verifyNoInteractions(tokens, accounts);
     }
 
     private void assertFailure(LoginRequest request, Reason reason) {

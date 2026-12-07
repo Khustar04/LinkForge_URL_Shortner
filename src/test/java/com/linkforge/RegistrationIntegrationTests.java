@@ -65,8 +65,8 @@ class RegistrationIntegrationTests {
 
     @AfterEach
     void cleanUp() {
-        deleteFixtureUsers();
         jdbc.update("DELETE FROM urls WHERE original_url = ?", destination);
+        deleteFixtureUsers();
     }
 
     @Test
@@ -75,7 +75,8 @@ class RegistrationIntegrationTests {
                 SELECT version FROM flyway_schema_history
                 WHERE success AND version IN ('1', '2') ORDER BY installed_rank
                 """, String.class)).containsExactly("1", "2");
-        var link = urls.create(destination);
+        long ownerId = auth.register(request(email("link-owner"))).id();
+        var link = urls.create(ownerId, destination);
         auth.register(request(email("new")));
         assertThat(urls.resolveOriginalUrl(link.shortCode()).toString()).isEqualTo(destination);
         assertThat(jdbc.queryForObject("SELECT count(*) FROM urls WHERE original_url = ?", Long.class, destination))

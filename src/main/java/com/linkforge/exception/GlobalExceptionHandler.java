@@ -23,6 +23,11 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
+    @ExceptionHandler(InvalidPaginationException.class)
+    ResponseEntity<Object> paginationFailure(InvalidPaginationException error, HttpServletRequest request) {
+        return problem(400, "INVALID_PAGINATION", error.getMessage(), HttpHeaders.EMPTY, request);
+    }
+
     @ExceptionHandler(AuthenticationFailure.class)
     ResponseEntity<Object> authenticationFailure(AuthenticationFailure error, HttpServletRequest request) {
         HttpHeaders headers = new HttpHeaders();

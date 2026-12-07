@@ -83,8 +83,8 @@ class AuthenticationIntegrationTests {
 
     @AfterEach
     void cleanUp() {
-        jdbc.update("DELETE FROM users WHERE email LIKE ?", prefix + "-%@example.test");
         jdbc.update("DELETE FROM urls WHERE original_url = ?", destination);
+        jdbc.update("DELETE FROM users WHERE email LIKE ?", prefix + "-%@example.test");
     }
 
     @Test
@@ -157,18 +157,25 @@ class AuthenticationIntegrationTests {
     }
 
     @Test
-    void v1RoutesRemainPublicWithTheirMvcErrorsAndRedirectHeaders() throws Exception {
+    void healthAndRedirectRemainPublicAndProtectedCreationKeepsMvcErrors() throws Exception {
         mvc.perform(get("/api/v1/health")).andExpect(status().isOk());
+        long userId = register(email("url-owner"), "URL Owner Fixture");
+        Instant now = clock.instant();
+        String authorization = "Bearer " + sign(userId, now, now.plusSeconds(60));
         String json = mapper.writeValueAsString(Map.of("originalUrl", destination));
-        var created = mvc.perform(post("/api/v1/urls").contentType(MediaType.APPLICATION_JSON).content(json))
+        var created = mvc.perform(post("/api/v1/urls").header(HttpHeaders.AUTHORIZATION, authorization)
+                        .contentType(MediaType.APPLICATION_JSON).content(json))
                 .andExpect(status().isCreated()).andReturn();
         String shortCode = mapper.readTree(created.getResponse().getContentAsString()).get("shortCode").asString();
         mvc.perform(get("/" + shortCode)).andExpect(status().isFound())
                 .andExpect(header().string(HttpHeaders.LOCATION, destination))
                 .andExpect(header().string(HttpHeaders.CACHE_CONTROL, "no-store"));
-        problem(mvc.perform(get("/api/v1/urls")), 405, "METHOD_NOT_ALLOWED", "/api/v1/urls")
-                .andExpect(header().string(HttpHeaders.ALLOW, containsString("POST")));
-        problem(mvc.perform(post("/api/v1/urls").contentType(MediaType.TEXT_PLAIN).content(json)),
+        problem(mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put("/api/v1/urls")),
+                405, "METHOD_NOT_ALLOWED", "/api/v1/urls")
+                .andExpect(header().string(HttpHeaders.ALLOW, containsString("POST")))
+                .andExpect(header().string(HttpHeaders.ALLOW, containsString("GET")));
+        problem(mvc.perform(post("/api/v1/urls").header(HttpHeaders.AUTHORIZATION, authorization)
+                        .contentType(MediaType.TEXT_PLAIN).content(json)),
                 415, "UNSUPPORTED_MEDIA_TYPE", "/api/v1/urls");
     }
 

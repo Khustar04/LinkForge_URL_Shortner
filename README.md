@@ -1,6 +1,6 @@
 # LinkForge
 
-**V2 Phase 2 — JWT authentication**
+**V2 Phase 3 — Link ownership and pagination**
 
 LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQL and gives each one a short link. Following a short link returns a temporary redirect to the original destination.
 
@@ -12,6 +12,7 @@ LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQ
 - Generate short URLs from a configured base URL and expose a simple health endpoint.
 - Register users with unique normalized emails and salted BCrypt password hashes.
 - Sign in with email and password and use a signed access token to retrieve the current account.
+- Create owned links and browse or retrieve their metadata through an authenticated, owner-scoped API.
 
 Built with Java 21, Spring Boot 4.1.3, Spring MVC, Spring Data JPA, Hibernate, Flyway, and PostgreSQL 18.7. Spring Boot manages Spring Security 7.1.3, including BCrypt password hashing and the Nimbus-backed JWT resource server. The Maven Wrapper 3.3.4 uses Maven 3.9.15. Tests use JUnit, Mockito, MockMvc, and PostgreSQL through a dedicated database or Testcontainers.
 
@@ -25,6 +26,8 @@ For each candidate, `SecureRandom.nextInt(62)` selects one of 62 digits or lette
 
 A redirect performs a case-sensitive lookup and preserves the destination's path, query, percent escapes, and fragment. The temporary status and `no-store` instruct clients and caches to check LinkForge again on later requests.
 
+Flyway V3 adds nullable `urls.user_id`. The `urls_user_id_fkey` foreign key points to `users.id` without cascading deletes. Existing rows retain a null owner and still redirect publicly. New API writes require an existing account. The composite index on `(user_id, created_at DESC, id DESC)` supports owner-scoped listing in the API's fixed order.
+
 ## API
 
 ### Health
@@ -37,7 +40,7 @@ A redirect performs a case-sensitive lookup and preserves the destination's path
 
 ### Create a short URL
 
-`POST /api/v1/urls` accepts `Content-Type: application/json`.
+`POST /api/v1/urls` accepts `Content-Type: application/json` and requires `Authorization: Bearer <access token>`. This is an intentional change from Phase 2, when creation was public. The verified token determines the owner. Client-supplied owner IDs, emails, and usernames have no effect.
 
 ```json
 {"originalUrl":"https://example.com/a%2Fb?q=a%2Bb&lang=en#part"}
@@ -55,6 +58,29 @@ A successful response returns `201 Created`. The short code and timestamp below 
 ```
 
 The destination must be an absolute HTTP or HTTPS URL of up to 2,048 characters. URL user information and unsafe control characters are rejected. LinkForge stores the destination as submitted.
+
+### List and retrieve your links
+
+`GET /api/v1/urls?page=0&size=20` is an authenticated endpoint that was unavailable in Phase 2. Pages are zero-based. `page` defaults to 0 and accepts 0–10,000. `size` defaults to 20 and accepts 1–100. Invalid values return 400 `INVALID_PAGINATION`. Responses use `Cache-Control: no-store`.
+
+```json
+{
+  "content": [{
+    "originalUrl": "https://example.com/article",
+    "shortCode": "aB7xK9p",
+    "shortUrl": "http://localhost:8080/aB7xK9p",
+    "createdAt": "2026-12-06T08:00:00Z"
+  }],
+  "page": 0,
+  "size": 20,
+  "totalElements": 1,
+  "totalPages": 1
+}
+```
+
+PostgreSQL filters rows and totals by the verified owner. The order is newest creation time first, then highest database ID for tied timestamps. A supported page past the end returns 200 with an empty `content` array and the owner's totals. Offset pagination skips `page × size` rows. Large offsets can cost more, and inserts between requests can shift page boundaries.
+
+`GET /api/v1/urls/{shortCode}` returns the same four metadata fields for a link you own, with `Cache-Control: no-store`. Unknown valid codes, links owned by someone else, and anonymous legacy links all return 404 `URL_NOT_FOUND`. Malformed codes follow the standard unmatched-route response. The repository looks up links by both code and owner, preventing a caller from reading another account's metadata by changing a code. This is protection against insecure direct object references, also called broken object-level authorization.
 
 ### Resolve a short URL
 
@@ -78,7 +104,7 @@ The API returns `201 Created` with a generated ID and timestamp.
 - The email is required. LinkForge trims surrounding whitespace and lowercases the address with `Locale.ROOT`. It accepts ASCII dot-atom addresses with a dotted domain, up to 254 characters overall. Dots and plus tags are preserved. Email delivery and ownership verification are outside this phase.
 - The password is required and must have at least 15 Unicode code points and at most 72 UTF-8 bytes. The byte limit comes from BCrypt. LinkForge rejects oversized passwords before hashing and preserves spaces and Unicode exactly as submitted. There are no character-class rules.
 
-Flyway V2 adds `users` with a generated `BIGINT` ID, `VARCHAR(100)` name, `VARCHAR(254)` email, `VARCHAR(255)` password hash, and `TIMESTAMPTZ` creation time. All fields are required. A check constraint requires lowercase ASCII email storage. The named `users_email_key` constraint enforces uniqueness for that canonical form. Accounts and URLs are independent.
+Flyway V2 adds `users` with a generated `BIGINT` ID, `VARCHAR(100)` name, `VARCHAR(254)` email, `VARCHAR(255)` password hash, and `TIMESTAMPTZ` creation time. All fields are required. A check constraint requires lowercase ASCII email storage. The named `users_email_key` constraint enforces uniqueness for that canonical form.
 
 Registration checks for an existing address before hashing with BCrypt cost 12 and a fresh salt. Hashing completes before the short insert transaction starts. If two requests race, PostgreSQL decides which insert succeeds. Only a violation of `users_email_key` becomes a duplicate-email response. Registration creates an account without a login session or token.
 
@@ -103,7 +129,9 @@ Send `GET /api/v1/auth/me` with `Authorization: Bearer <access token>`. HTTP 200
 | `POST /api/v1/auth/register` | Public |
 | `POST /api/v1/auth/login` | Public |
 | `GET /api/v1/health` | Public |
-| `POST /api/v1/urls` | Public in Phase 2 |
+| `POST /api/v1/urls` | Valid Bearer access token |
+| `GET /api/v1/urls` | Valid Bearer access token, own links only |
+| `GET /api/v1/urls/{shortCode}` | Valid Bearer access token, link owner only |
 | `GET /{shortCode}` | Public for the existing seven-character Base62 redirect |
 | `GET /api/v1/auth/me` | Valid Bearer access token |
 | Other mapped endpoints | Denied by default |
@@ -117,10 +145,11 @@ Errors use `application/problem+json` with the RFC 9457 fields and a stable `err
 - **400** — `INVALID_URL` for rejected destinations or `MALFORMED_JSON` for missing or unreadable request bodies.
 - **400** — `INVALID_NAME`, `INVALID_EMAIL`, or `INVALID_PASSWORD` for a rejected registration field.
 - **400** — `INVALID_LOGIN_REQUEST` for missing or invalid login fields.
+- **400** — `INVALID_PAGINATION` for invalid or out-of-range pagination parameters.
 - **401** — `INVALID_CREDENTIALS` for an unknown login email or incorrect password. The response is identical in both cases.
 - **401** — `AUTHENTICATION_REQUIRED` for a protected request without a token, or `INVALID_TOKEN` for an invalid, expired, or unusable token. Bearer failures carry a `WWW-Authenticate` challenge.
 - **403** — `ACCESS_DENIED` when a recognized identity requests a mapped endpoint it cannot access.
-- **404** — `URL_NOT_FOUND` for an absent seven-character code or `RESOURCE_NOT_FOUND` for an unmatched route.
+- **404** — `URL_NOT_FOUND` for a valid code unavailable to the endpoint or caller, or `RESOURCE_NOT_FOUND` for an unmatched route.
 - **405** — `METHOD_NOT_ALLOWED`, with the supported methods in `Allow`.
 - **409** — `EMAIL_ALREADY_EXISTS` when the normalized email is already registered.
 - **415** — `UNSUPPORTED_MEDIA_TYPE` for an unsupported request content type.
@@ -233,7 +262,10 @@ From another terminal on Windows, while the application is running:
 $base = 'http://localhost:8080'
 curl.exe -i "$base/api/v1/health"
 $body = @{ originalUrl = 'https://example.com/a%2Fb?q=a%2Bb&lang=en#part' } | ConvertTo-Json
-$link = Invoke-RestMethod -Uri "$base/api/v1/urls" -Method Post -ContentType 'application/json' -Body $body
+# Set $accessToken from your login response in this local session.
+$headers = @{ Authorization = "Bearer $accessToken" }
+$link = Invoke-RestMethod -Uri "$base/api/v1/urls" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
+Invoke-RestMethod -Uri "$base/api/v1/urls?page=0&size=20" -Headers $headers
 curl.exe -i "$base/$($link.shortCode)"
 curl.exe -i "$base/bad-code"
 ```
@@ -241,6 +273,8 @@ curl.exe -i "$base/bad-code"
 In Postman, send the registration example as raw JSON to `http://localhost:8080/api/v1/auth/register`. Check the four public fields in the 201 response. Resend with the same email and then with different capitalization. Both should return 409. Try an invalid name, email, and short password separately, followed by malformed JSON. Check the 400 error codes and confirm the response omits sensitive values. Repeat the V1 health, URL creation, and redirect checks above.
 
 For authentication, send the login example with **Authorization > No Auth**. In a separate GET request to `/api/v1/auth/me`, choose **Authorization > Bearer Token** and paste the access token in the token field. Check the current account and `no-store`. Repeat without a token, with a changed token, and after expiration plus the 30-second clock-skew allowance. Expect 401 with a Bearer challenge. Compare incorrect-password and unknown-email login responses. Keep the token local to Postman and out of shared collections and exports.
+
+Register and log in as two disposable accounts. Create at least two links with A and one with B. List links under each token and compare the owner-scoped totals. Set `size=1` for A and check pages 0 and 1, then try `size=0` for `INVALID_PAGINATION`. Fetch one of A's links through the private endpoint using both tokens. Expect 200 for A and 404 for B. Remove authorization and confirm that creation and private reads return 401, while both public short links still return 302. Disable automatic redirects to inspect the original response.
 
 ## Automated tests
 
@@ -268,6 +302,12 @@ If the wrapper cannot use the cache or download Maven, select JDK 21 and invoke 
 ```
 
 [GitHub Actions](.github/workflows/ci.yml) uses Java 21 and a PostgreSQL 18.7 service with throwaway job credentials. Those credentials exist only to initialize and use the service container for one job. Application credentials remain private and are never needed by CI.
+
+## V2 Phase 3 verification
+
+- Windows Maven Wrapper `clean verify` passed 190 tests with Java 21.0.11, Maven 3.9.15, and PostgreSQL 18.7. All 173 baseline cases and 17 new cases passed, with zero failures, errors, or skips.
+- The PostgreSQL suite verified the V3 foreign key, owner-scoped pagination and retrieval using signed JWTs, collision retries with the same owner, concurrent inserts, and cleanup that preserved unrelated fixtures.
+- The packaged upgrade migrated a database seeded by the pre-V3 JAR. Its existing account could still sign in, and its legacy link retained a null owner and a public redirect. Two-account live checks verified separate listings, owner-scoped totals, uniform private 404 responses, public redirects, and the exact owner IDs stored by PostgreSQL.
 
 ## V2 Phase 2 verification
 
@@ -303,9 +343,10 @@ API errors omit database diagnostics, stack traces, submitted destinations, and 
 
 ## Roadmap and limitations
 
-- **V1.0** implements creation, persistence, redirects, and standardized API errors. Links have no expiration, ownership, edit or delete API, or click statistics.
+- **V1.0** introduced public creation, persistence, redirects, and standardized API errors.
 - **V2 Phase 1** implements registration and secure password storage.
-- **V2 Phase 2** implements email/password login, HS256 access tokens, and the protected current-user API. URL ownership remains planned.
+- **V2 Phase 2** implements email/password login, HS256 access tokens, and the protected current-user API.
+- **V2 Phase 3** requires authentication for URL creation and adds owner-only detail and paginated listing. Legacy links keep their public redirects. Editing, ownership transfer, deletion, expiration, custom aliases, and analytics are outside this phase.
 - **V3, planned** — evaluate operational monitoring and abuse controls before wider use.
 
 The explicit HTTP 409 response reveals account existence. The application has no email verification, MFA, registration or login rate limiting, refresh tokens, or immediate per-token revocation. Use HTTPS outside local development. Reusing the same signing key across restarts preserves unexpired tokens. Replacing the key invalidates tokens issued under the old key, so a deployed service needs an explicit rotation and reauthentication strategy. This is a local portfolio backend. CI runs the build and tests only.

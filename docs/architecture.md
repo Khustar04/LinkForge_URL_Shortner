@@ -34,7 +34,7 @@ flowchart LR
 
 `CreateUrlRequest` models the JSON input. `CreateUrlResponse` carries the original URL, generated code, complete short URL, and creation timestamp. `Url` is the persistence entity. Controllers use constructor injection and leave URL validation and persistence decisions to the service.
 
-## URL creation
+## URL creation before Phase 3
 
 ```mermaid
 sequenceDiagram
@@ -166,7 +166,7 @@ sequenceDiagram
 
 `RegisterRequest` accepts the name, email, and password. Its string representation omits all fields and the password is write-only for JSON. `RegisterResponse` exposes the generated ID and timestamp with the normalized name and email. The controller returns this DTO. The stored hash is excluded from entity JSON.
 
-Flyway V2 creates `users` with a generated `BIGINT` ID, required `VARCHAR(100)` name, required `VARCHAR(254)` email, required `VARCHAR(255)` password hash, and required `TIMESTAMPTZ` creation time. Email uses the `C` collation. A check constraint rejects uppercase and non-ASCII storage, so a regular unique constraint on the canonical email prevents case variants even when an insert bypasses the API. Accounts and URLs have independent tables.
+Flyway V2 creates `users` with a generated `BIGINT` ID, required `VARCHAR(100)` name, required `VARCHAR(254)` email, required `VARCHAR(255)` password hash, and required `TIMESTAMPTZ` creation time. Email uses the `C` collation. A check constraint rejects uppercase and non-ASCII storage, so a regular unique constraint on the canonical email prevents case variants even when an insert bypasses the API.
 
 The service trims name and email whitespace and lowercases ASCII email addresses with `Locale.ROOT`. It validates names up to 100 Unicode code points and emails up to 254 characters. The password is passed unchanged to the encoder after checking for at least 15 Unicode code points and no more than 72 UTF-8 bytes. The upper limit comes from BCrypt and is checked before encoding.
 
@@ -217,4 +217,101 @@ The [endpoint access list](../README.md#sign-in-and-retrieve-the-current-user) n
 `AuthenticationEntryPoint` writes 401 ProblemDetail responses and Bearer challenges when authentication is missing or invalid. `AccessDeniedHandler` writes 403 when a verified identity cannot access a mapped endpoint. `GlobalExceptionHandler` handles errors after MVC receives the request, including login validation, incorrect credentials, database failures, and tokens that reference a missing account. Both layers use the same ProblemDetail fields.
 
 The application keeps no token or session table. A token can be presented again until it expires unless the account is gone or the signing key changes. There is no refresh or per-token revocation mechanism. Keep the symmetric key private and use HTTPS outside local development; anyone with the key can sign tokens and anyone with a valid token can act as its subject during the validity window.
+
+## V2 Phase 3 ownership
+
+```mermaid
+erDiagram
+    USERS |o..o{ URLS : owns
+    USERS {
+        bigint id PK "Generated identity"
+        varchar name
+        varchar email UK
+        varchar password_hash
+        timestamptz created_at
+    }
+    URLS {
+        bigint id PK "Generated identity"
+        bigint user_id FK "Null for anonymous legacy rows"
+        text original_url
+        varchar short_code UK "Case-sensitive"
+        timestamptz created_at
+    }
+```
+
+Flyway V3 adds `urls.user_id`, the `urls_user_id_fkey` foreign key, and the `urls_owner_created_id_idx` index on `(user_id, created_at DESC, id DESC)`. The nullable column preserves anonymous rows that predate V3. Application writes require an existing user even though the database can store a null owner for legacy data. The foreign key prevents a non-null owner from referencing a missing account. The index starts with the owner ID and then matches the fixed list order. Existing migrations and short-code uniqueness are unchanged. JPA maps a lazy relationship from each URL to its owner, with no cascade or reverse collection.
+
+### Authenticated creation
+
+```mermaid
+sequenceDiagram
+    actor Client
+    participant Security as Spring Security
+    participant Controller as UrlController
+    participant Service as UrlService
+    participant Account as CurrentAccountService
+    participant DB as PostgreSQL
+    Client->>Security: POST /api/v1/urls with Bearer token
+    Security->>Controller: Verify token and supply its subject
+    Controller->>Service: Create with subject ID and originalUrl
+    Service->>Account: Require existing account
+    Account->>DB: Check account by ID
+    loop Up to five attempts
+        Service->>Service: Generate Base62 code and start REQUIRES_NEW
+        Service->>Account: Obtain a JPA owner reference in this transaction
+        Service->>DB: Insert URL and owner ID
+        alt Candidate succeeds
+            DB-->>Service: Commit
+            Service-->>Client: 201 with URL metadata
+        else Short-code unique constraint rejects insert
+            DB-->>Service: Roll back and retry with same owner ID
+        end
+    end
+```
+
+Creation requires a Bearer token as of Phase 3. Only the verified JWT subject supplies the owner ID. Any client-supplied ownership field has no effect. Each attempt gets a fresh managed JPA reference in the new transaction. Only SQLSTATE `23505` on `urls_short_code_key` triggers a retry. Foreign-key and other database failures follow the existing error mapping.
+
+### Owner-scoped retrieval
+
+```mermaid
+sequenceDiagram
+    actor Client
+    participant Security as Spring Security
+    participant URL as UrlController and UrlService
+    participant Repository as UrlRepository
+    participant DB as PostgreSQL
+    Client->>Security: GET /api/v1/urls or /api/v1/urls/{shortCode}
+    Security->>URL: Verify token and supply its subject
+    URL->>DB: Confirm the account still exists
+    alt Personal listing
+        URL->>Repository: List by owner with page and size
+        Repository->>DB: Owner filter, fixed order, offset and limit
+        DB-->>URL: Owner-scoped page and totals
+        URL-->>Client: 200 page DTO with no-store
+    else Private metadata
+        URL->>Repository: Find by short code and owner ID
+        Repository->>DB: Query with both predicates
+        DB-->>URL: Owned row or no match
+        URL-->>Client: 200 metadata or 404 URL_NOT_FOUND
+    end
+```
+
+The service checks account existence for both reads and uses read-only transactions. A verified token for a missing account receives 401 `INVALID_TOKEN`. Ownership is part of the database predicate, so changing the code cannot return another account's metadata. This prevents insecure direct object references and broken object-level authorization. A foreign, unknown, or legacy code produces the same not-found status and error code. DTO mapping leaves the lazy account reference untouched.
+
+Pages start at 0 and default to a size of 20. Page numbers through 10,000 and sizes from 1 to 100 are supported. Invalid values return 400 `INVALID_PAGINATION`. The query sorts by creation time descending and database ID descending. A page past the last result is empty and still reports the owner's totals. Large offsets take more work to skip, and concurrent writes can move records between pages.
+
+### Public redirect flow
+
+```mermaid
+flowchart LR
+    Browser["GET /{shortCode} without authentication"] --> Security["Security confirms the redirect controller is selected"]
+    Security --> Lookup["Look up exact case-sensitive code"]
+    Lookup --> DB[("PostgreSQL: owned and legacy rows")]
+    DB --> Outcome{"Valid stored destination?"}
+    Outcome -->|Yes| Redirect["302 with exact Location and no-store"]
+    Outcome -->|Missing| NotFound["404 URL_NOT_FOUND"]
+    Outcome -->|Invalid stored URL| Error["Existing server error response"]
+```
+
+The public redirect does a code-only lookup and returns an empty body. The private API uses a separate query and never loads a foreign or anonymous link into its response.
 
