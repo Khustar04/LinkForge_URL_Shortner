@@ -1,21 +1,34 @@
 package com.linkforge.service;
 
 import java.net.URI;
+import java.time.Clock;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 
 import com.linkforge.dto.CreateUrlResponse;
+import com.linkforge.dto.UrlPageResponse;
+import com.linkforge.entity.LinkStatus;
 import com.linkforge.entity.Url;
+import com.linkforge.exception.AliasException;
+import com.linkforge.exception.InvalidPaginationException;
 import com.linkforge.exception.InvalidUrlException;
 import com.linkforge.exception.ShortCodeGenerationException;
+import com.linkforge.exception.UrlLifecycleException;
+import com.linkforge.exception.UrlLifecycleException.Reason;
 import com.linkforge.exception.UrlNotFoundException;
 import com.linkforge.repository.UrlRepository;
+import com.linkforge.util.AliasPolicy;
 import com.linkforge.util.ShortCodeGenerator;
 import org.postgresql.util.PSQLException;
 import org.postgresql.util.PSQLState;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.data.domain.PageRequest;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
 @Service
@@ -23,55 +36,180 @@ public class UrlService {
 
     private static final int MAX_URL_LENGTH = 2048;
     private static final int MAX_INSERT_ATTEMPTS = 5;
+    private static final int MAX_RANDOM_DRAWS_PER_ATTEMPT = 5;
     private static final String SHORT_CODE_CONSTRAINT = "urls_short_code_key";
+    private static final int DEFAULT_PAGE_SIZE = 20;
+    private static final int MAX_PAGE_SIZE = 100;
+    private static final int MAX_PAGE_NUMBER = 10_000;
+    private static final Duration MAX_EXPIRATION = Duration.ofDays(3650);
 
     private final UrlRepository repository;
     private final ShortCodeGenerator shortCodes;
+    private final CurrentAccountService accounts;
     private final TransactionTemplate insertTransaction;
+    private final Clock clock;
     private final String baseUrl;
 
     public UrlService(UrlRepository repository, ShortCodeGenerator shortCodes,
-                      PlatformTransactionManager transactionManager, @Value("${app.base-url}") String baseUrl) {
+                      CurrentAccountService accounts, PlatformTransactionManager transactionManager, Clock clock,
+                      @Value("${app.base-url}") String baseUrl) {
         this.repository = repository;
         this.shortCodes = shortCodes;
+        this.accounts = accounts;
+        this.clock = clock;
         this.insertTransaction = new TransactionTemplate(transactionManager);
         this.insertTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.baseUrl = normalizeBaseUrl(baseUrl);
     }
 
-    public CreateUrlResponse create(String originalUrl) {
+    public CreateUrlResponse create(long ownerId, String originalUrl) {
+        return create(ownerId, originalUrl, null);
+    }
+
+    public CreateUrlResponse create(long ownerId, String originalUrl, String customAlias) {
+        return create(ownerId, originalUrl, customAlias, null);
+    }
+
+    public CreateUrlResponse create(long ownerId, String originalUrl, String customAlias, Instant expiration) {
+        accounts.requireExisting(ownerId);
         try {
             validateOriginalUrl(originalUrl);
         } catch (IllegalArgumentException exception) {
             throw new InvalidUrlException();
         }
 
-        for (int attempt = 0; attempt < MAX_INSERT_ATTEMPTS; attempt++) {
-            String shortCode = shortCodes.generate();
-            Url saved;
+        Instant expiresAt = expiration == null ? null : expiration.truncatedTo(ChronoUnit.MICROS);
+        if (customAlias != null) {
+            AliasPolicy.validateRequested(customAlias);
+        }
+        validateExpiration(expiresAt, clock.instant());
+
+        if (customAlias != null) {
             try {
-                saved = insertTransaction.execute(status -> repository.saveAndFlush(new Url(originalUrl, shortCode)));
+                return insert(ownerId, originalUrl, customAlias, expiresAt);
+            } catch (DataIntegrityViolationException exception) {
+                if (isShortCodeCollision(exception)) {
+                    throw new AliasException(AliasException.Reason.ALIAS_ALREADY_EXISTS);
+                }
+                throw exception;
+            }
+        }
+
+        for (int attempt = 0; attempt < MAX_INSERT_ATTEMPTS; attempt++) {
+            String shortCode = nextRandomCode();
+            try {
+                return insert(ownerId, originalUrl, shortCode, expiresAt);
             } catch (DataIntegrityViolationException exception) {
                 if (!isShortCodeCollision(exception)) {
                     throw exception;
                 }
-                continue;
             }
-
-            return new CreateUrlResponse(
-                    saved.getOriginalUrl(), saved.getShortCode(),
-                    baseUrl + "/" + saved.getShortCode(), saved.getCreatedAt());
         }
 
         throw new ShortCodeGenerationException();
     }
 
-    public URI resolveOriginalUrl(String shortCode) {
-        if (shortCode == null || !shortCode.matches("[0-9A-Za-z]{7}")) {
+    private CreateUrlResponse insert(long ownerId, String originalUrl, String shortCode, Instant expiresAt) {
+        return insertTransaction.execute(status -> {
+            var owner = accounts.reference(ownerId);
+            Instant now = clock.instant();
+            validateExpiration(expiresAt, now);
+            Url saved = repository.saveAndFlush(new Url(originalUrl, shortCode, owner,
+                    now.truncatedTo(ChronoUnit.MICROS), expiresAt));
+            Instant responseTime = expiresAt == null ? now : clock.instant();
+            validateExpiration(expiresAt, responseTime);
+            return metadata(saved, responseTime);
+        });
+    }
+
+    private static void validateExpiration(Instant expiresAt, Instant now) {
+        if (expiresAt != null && (!expiresAt.isAfter(now) || expiresAt.isAfter(now.plus(MAX_EXPIRATION)))) {
+            throw new UrlLifecycleException(Reason.INVALID_EXPIRATION);
+        }
+    }
+
+    private String nextRandomCode() {
+        for (int draw = 0; draw < MAX_RANDOM_DRAWS_PER_ATTEMPT; draw++) {
+            String candidate = shortCodes.generate();
+            if (!AliasPolicy.isReserved(candidate)) {
+                return candidate;
+            }
+        }
+        throw new ShortCodeGenerationException();
+    }
+
+    @Transactional(readOnly = true)
+    public UrlPageResponse listOwned(long ownerId, String page, String size) {
+        accounts.requireExisting(ownerId);
+        int pageNumber = pageValue(page, 0, 0, MAX_PAGE_NUMBER);
+        int pageSize = pageValue(size, DEFAULT_PAGE_SIZE, 1, MAX_PAGE_SIZE);
+        var links = repository.findAllByOwner_IdAndDeletedAtIsNullOrderByCreatedAtDescIdDesc(ownerId,
+                PageRequest.of(pageNumber, pageSize));
+        Instant now = clock.instant();
+        return new UrlPageResponse(links.map(url -> metadata(url, now)).getContent(), pageNumber, pageSize,
+                links.getTotalElements(), links.getTotalPages());
+    }
+
+    @Transactional(readOnly = true)
+    public CreateUrlResponse getOwned(long ownerId, String shortCode) {
+        accounts.requireExisting(ownerId);
+        requireLookupFormat(shortCode);
+        Url link = repository.findByShortCodeAndOwner_IdAndDeletedAtIsNull(shortCode, ownerId)
+                .orElseThrow(UrlNotFoundException::new);
+        return metadata(link, clock.instant());
+    }
+
+    @Transactional
+    public void deleteOwned(long ownerId, String shortCode) {
+        accounts.requireExisting(ownerId);
+        requireLookupFormat(shortCode);
+        Instant deletedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
+        if (repository.markDeleted(shortCode, ownerId, deletedAt) == 0
+                && !repository.existsByShortCodeAndOwner_Id(shortCode, ownerId)) {
             throw new UrlNotFoundException();
         }
+    }
+
+    private CreateUrlResponse metadata(Url url, Instant now) {
+        return new CreateUrlResponse(url.getOriginalUrl(), url.getShortCode(),
+                baseUrl + "/" + url.getShortCode(), url.getCreatedAt(), url.getExpiresAt(), url.statusAt(now));
+    }
+
+    private static int pageValue(String input, int defaultValue, int minimum, int maximum) {
+        if (input == null) {
+            return defaultValue;
+        }
+        if (!input.matches("[0-9]+")) {
+            throw new InvalidPaginationException();
+        }
+        try {
+            int value = Integer.parseInt(input);
+            if (value >= minimum && value <= maximum) {
+                return value;
+            }
+        } catch (NumberFormatException ignored) {
+            // Oversized decimal input is also an invalid page request.
+        }
+        throw new InvalidPaginationException();
+    }
+
+    public URI resolveOriginalUrl(String shortCode) {
+        requireLookupFormat(shortCode);
         Url url = repository.findByShortCode(shortCode).orElseThrow(UrlNotFoundException::new);
+        LinkStatus status = url.statusAt(clock.instant());
+        if (status == LinkStatus.DELETED) {
+            throw new UrlLifecycleException(Reason.URL_DELETED);
+        }
+        if (status == LinkStatus.EXPIRED) {
+            throw new UrlLifecycleException(Reason.URL_EXPIRED);
+        }
         return validateOriginalUrl(url.getOriginalUrl());
+    }
+
+    private static void requireLookupFormat(String code) {
+        if (!AliasPolicy.matchesFormat(code)) {
+            throw new UrlNotFoundException();
+        }
     }
 
     private static URI validateOriginalUrl(String originalUrl) {

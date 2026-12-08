@@ -32,6 +32,8 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+      - name: Generate an ephemeral JWT test key
+        run: printf 'TEST_JWT_SECRET_BASE64=%s\n' "$(openssl rand -base64 32)" >> "$GITHUB_ENV"
       - name: Verify with PostgreSQL
         env:
           TEST_DB_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports[5432] }}/linkforge_test_db
