@@ -1,14 +1,19 @@
 package com.linkforge.service;
 
+import java.time.Clock;
 import java.time.Instant;
+import java.time.ZoneOffset;
 import java.util.Optional;
 
 import com.linkforge.dto.CreateUrlResponse;
+import com.linkforge.entity.LinkStatus;
 import com.linkforge.entity.Url;
 import com.linkforge.entity.User;
+import com.linkforge.exception.AliasException;
 import com.linkforge.exception.AuthenticationFailure;
 import com.linkforge.exception.InvalidUrlException;
 import com.linkforge.exception.ShortCodeGenerationException;
+import com.linkforge.exception.UrlLifecycleException;
 import com.linkforge.exception.UrlNotFoundException;
 import com.linkforge.repository.UrlRepository;
 import com.linkforge.util.ShortCodeGenerator;
@@ -68,7 +73,8 @@ class UrlServiceTests {
 
     @BeforeEach
     void createService() {
-        service = new UrlService(repository, shortCodes, accounts, transactions, "https://links.example/prefix/");
+        service = new UrlService(repository, shortCodes, accounts, transactions,
+                Clock.fixed(CREATED_AT, ZoneOffset.UTC), "https://links.example/prefix/");
     }
 
     @Test
@@ -77,7 +83,7 @@ class UrlServiceTests {
         stubSuccessfulInsert();
 
         assertThat(service.create(OWNER_ID, ORIGINAL_URL)).isEqualTo(new CreateUrlResponse(
-                ORIGINAL_URL, "aB7xK9p", "https://links.example/prefix/aB7xK9p", CREATED_AT));
+                ORIGINAL_URL, "aB7xK9p", "https://links.example/prefix/aB7xK9p", CREATED_AT, null, LinkStatus.ACTIVE));
     }
 
     @ParameterizedTest
@@ -113,7 +119,8 @@ class UrlServiceTests {
     @ValueSource(strings = {"/", "ftp://links.example", "https://user@links.example",
             "https://links.example?query=1", "https://links.example#anchor"})
     void rejectsInvalidBaseUrls(String baseUrl) {
-        assertThatThrownBy(() -> new UrlService(repository, shortCodes, accounts, transactions, baseUrl))
+        assertThatThrownBy(() -> new UrlService(repository, shortCodes, accounts, transactions,
+                Clock.fixed(CREATED_AT, ZoneOffset.UTC), baseUrl))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("app.base-url");
     }
@@ -130,7 +137,10 @@ class UrlServiceTests {
                 .thenThrow(collision)
                 .thenAnswer(invocation -> persisted(invocation.getArgument(0)));
 
-        assertThat(service.create(OWNER_ID, ORIGINAL_URL).shortCode()).isEqualTo("zY9xW8v");
+        Instant expiration = CREATED_AT.plusSeconds(60);
+        var response = service.create(OWNER_ID, ORIGINAL_URL, null, expiration);
+        assertThat(response.shortCode()).isEqualTo("zY9xW8v");
+        assertThat(response.expiresAt()).isEqualTo(expiration);
 
         var definition = ArgumentCaptor.forClass(TransactionDefinition.class);
         var url = ArgumentCaptor.forClass(Url.class);
@@ -149,6 +159,34 @@ class UrlServiceTests {
         assertThat(url.getAllValues()).extracting(Url::getShortCode).containsExactly("aB7xK9p", "zY9xW8v");
         assertThat(url.getAllValues()).allSatisfy(link ->
                 assertThat(ReflectionTestUtils.getField(link, "owner")).isSameAs(owner));
+        assertThat(url.getAllValues()).extracting(Url::getExpiresAt).containsExactly(expiration, expiration);
+    }
+
+    @ParameterizedTest
+    @ValueSource(longs = {-1000, 0, 999, 315360001000000000L})
+    void rejectsPastEqualSubMicrosecondAndOutOfRangeExpiration(long offsetNanos) {
+        assertThatThrownBy(() -> service.create(OWNER_ID, ORIGINAL_URL, null, CREATED_AT.plusNanos(offsetNanos)))
+                .isInstanceOfSatisfying(UrlLifecycleException.class,
+                        error -> assertThat(error.getReason()).isEqualTo(UrlLifecycleException.Reason.INVALID_EXPIRATION));
+        verifyNoInteractions(shortCodes, repository, transactions);
+    }
+
+    @Test
+    void rollsBackIfExpirationArrivesWhileInsertIsFlushing() {
+        var clock = mock(Clock.class);
+        var expiration = CREATED_AT.plusSeconds(1);
+        when(clock.instant()).thenReturn(CREATED_AT, CREATED_AT, expiration);
+        var shortLived = new UrlService(repository, shortCodes, accounts, transactions, clock, "https://links.example");
+        var tx = new SimpleTransactionStatus();
+        when(transactions.getTransaction(any())).thenReturn(tx);
+        when(accounts.reference(OWNER_ID)).thenReturn(owner);
+        when(repository.saveAndFlush(any(Url.class))).thenAnswer(call -> call.getArgument(0));
+
+        assertThatThrownBy(() -> shortLived.create(OWNER_ID, ORIGINAL_URL, "short-lived", expiration))
+                .isInstanceOfSatisfying(UrlLifecycleException.class,
+                        error -> assertThat(error.getReason()).isEqualTo(UrlLifecycleException.Reason.INVALID_EXPIRATION));
+        verify(transactions).rollback(tx);
+        verifyNoInteractions(shortCodes);
     }
 
     @Test
@@ -202,7 +240,7 @@ class UrlServiceTests {
 
     @ParameterizedTest
     @NullAndEmptySource
-    @ValueSource(strings = {"short", "toolong1", "abc-def", "abc_def", "abc123é"})
+    @ValueSource(strings = {"ab", "abcdefghijklmnopq", "abc.def", "abc+def", "abc123é"})
     void rejectsMalformedCodesBeforeLookup(String code) {
         assertThatThrownBy(() -> service.resolveOriginalUrl(code)).isInstanceOf(UrlNotFoundException.class);
         verifyNoInteractions(repository);
@@ -227,6 +265,55 @@ class UrlServiceTests {
         when(accounts.reference(OWNER_ID)).thenReturn(owner);
         when(transactions.getTransaction(any())).thenReturn(new SimpleTransactionStatus());
         when(repository.saveAndFlush(any(Url.class))).thenAnswer(invocation -> persisted(invocation.getArgument(0)));
+    }
+
+    @Test
+    void passesExactCustomAliasAndPreservesResponseWithoutDrawingRandomCode() {
+        stubSuccessfulInsert();
+        var result = service.create(OWNER_ID, ORIGINAL_URL, "My-Link_1");
+        assertThat(result.shortCode()).isEqualTo("My-Link_1");
+        assertThat(result.shortUrl()).isEqualTo("https://links.example/prefix/My-Link_1");
+        assertThat(result.originalUrl()).isEqualTo(ORIGINAL_URL);
+        verifyNoInteractions(shortCodes);
+    }
+
+    @Test
+    void reservedRandomDrawIsSkippedBeforeOpeningAnInsertTransaction() {
+        when(shortCodes.generate()).thenReturn("SwAgGeR", "usable1");
+        stubSuccessfulInsert();
+        assertThat(service.create(OWNER_ID, ORIGINAL_URL, null).shortCode()).isEqualTo("usable1");
+        verify(shortCodes, times(2)).generate();
+        verify(transactions).getTransaction(any());
+    }
+
+    @Test
+    void repeatedReservedDrawsFailWithinABoundedBudget() {
+        when(shortCodes.generate()).thenReturn("Swagger");
+        assertThatThrownBy(() -> service.create(OWNER_ID, ORIGINAL_URL)).isInstanceOf(ShortCodeGenerationException.class);
+        verify(shortCodes, times(5)).generate();
+        verifyNoInteractions(transactions, repository);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"23505, urls_short_code_key", "23503, urls_user_id_fkey", "23505, urls_pkey"})
+    void customInsertRollsBackWithoutRetryingOrDrawingRandomCode(String state, String constraint) {
+        var transaction = new SimpleTransactionStatus();
+        when(transactions.getTransaction(any())).thenReturn(transaction);
+        when(accounts.reference(OWNER_ID)).thenReturn(owner);
+        var failure = constraintFailure(state, constraint);
+        when(repository.saveAndFlush(any(Url.class))).thenThrow(failure);
+
+        var thrown = assertThatThrownBy(() -> service.create(OWNER_ID, ORIGINAL_URL, "Custom-Alias"));
+        if ("urls_short_code_key".equals(constraint)) {
+            thrown.isInstanceOfSatisfying(AliasException.class,
+                    error -> assertThat(error.getReason()).isEqualTo(AliasException.Reason.ALIAS_ALREADY_EXISTS));
+        } else {
+            thrown.isSameAs(failure);
+        }
+        verify(transactions).getTransaction(any());
+        verify(transactions).rollback(transaction);
+        verify(repository).saveAndFlush(any(Url.class));
+        verifyNoInteractions(shortCodes);
     }
 
     @Test

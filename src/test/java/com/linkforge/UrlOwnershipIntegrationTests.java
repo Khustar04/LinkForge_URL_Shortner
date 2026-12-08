@@ -121,7 +121,7 @@ class UrlOwnershipIntegrationTests {
         problem(mvc.perform(get(URLS)), 401, "AUTHENTICATION_REQUIRED", URLS);
         problem(mvc.perform(get(URLS + "/" + CASE_CODE)),
                 401, "AUTHENTICATION_REQUIRED", URLS + "/" + CASE_CODE);
-        problem(mvc.perform(get(URLS + "/bad-code")), 404, "RESOURCE_NOT_FOUND", URLS + "/bad-code");
+        problem(mvc.perform(get(URLS + "/bad.code")), 404, "RESOURCE_NOT_FOUND", URLS + "/bad.code");
 
         for (String invalid : List.of("Bearer fixture-not-a-jwt", expiredBearer(), bearer(Long.MAX_VALUE))) {
             problem(mvc.perform(post(URLS).header(HttpHeaders.AUTHORIZATION, invalid)

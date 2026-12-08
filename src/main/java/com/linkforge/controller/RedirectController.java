@@ -1,6 +1,7 @@
 package com.linkforge.controller;
 
 import com.linkforge.service.UrlService;
+import com.linkforge.util.AliasPolicy;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -17,7 +18,7 @@ public class RedirectController {
         this.urlService = urlService;
     }
 
-    @GetMapping("/{shortCode:[0-9A-Za-z]{7}}")
+    @GetMapping("/" + AliasPolicy.PATH_VARIABLE)
     public ResponseEntity<Void> redirect(@PathVariable String shortCode) {
         return ResponseEntity.status(HttpStatus.FOUND)
                 .location(urlService.resolveOriginalUrl(shortCode))

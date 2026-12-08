@@ -23,6 +23,20 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
     private static final Logger LOG = LoggerFactory.getLogger(GlobalExceptionHandler.class);
 
+    @ExceptionHandler(UrlLifecycleException.class)
+    ResponseEntity<Object> lifecycleFailure(UrlLifecycleException error, HttpServletRequest request) {
+        var headers = new HttpHeaders();
+        headers.setCacheControl("no-store");
+        int status = error.getReason() == UrlLifecycleException.Reason.INVALID_EXPIRATION ? 400 : 410;
+        return problem(status, error.getReason().name(), error.getMessage(), headers, request);
+    }
+
+    @ExceptionHandler(AliasException.class)
+    ResponseEntity<Object> aliasFailure(AliasException error, HttpServletRequest request) {
+        int status = error.getReason() == AliasException.Reason.ALIAS_ALREADY_EXISTS ? 409 : 400;
+        return problem(status, error.getReason().name(), error.getMessage(), HttpHeaders.EMPTY, request);
+    }
+
     @ExceptionHandler(InvalidPaginationException.class)
     ResponseEntity<Object> paginationFailure(InvalidPaginationException error, HttpServletRequest request) {
         return problem(400, "INVALID_PAGINATION", error.getMessage(), HttpHeaders.EMPTY, request);

@@ -53,7 +53,7 @@ class GlobalExceptionHandlerTests {
 
     @Test
     void invalidDestination() throws Exception {
-        when(service.create(42L, PRIVATE)).thenThrow(new InvalidUrlException());
+        when(service.create(42L, PRIVATE, null, null)).thenThrow(new InvalidUrlException());
         problem(post(PATH).contentType(MediaType.APPLICATION_JSON).content("{\"originalUrl\":\"private-marker\"}"),
                 PATH, 400, "INVALID_URL");
     }
@@ -64,7 +64,7 @@ class GlobalExceptionHandlerTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/bad-code", "/api/v1/no/such/resource"})
+    @ValueSource(strings = {"/bad.code", "/api/v1/no/such/resource"})
     void unmatchedPath(String path) throws Exception {
         problem(get(path), path, 404, "RESOURCE_NOT_FOUND");
     }
@@ -95,7 +95,7 @@ class GlobalExceptionHandlerTests {
 
     @Test
     void exhaustedRetries() throws Exception {
-        when(service.create(42L, "https://example.com")).thenThrow(new ShortCodeGenerationException());
+        when(service.create(42L, "https://example.com", null, null)).thenThrow(new ShortCodeGenerationException());
         problem(post(PATH).contentType(MediaType.APPLICATION_JSON).content("{\"originalUrl\":\"https://example.com\"}"),
                 PATH, 503, "SHORT_CODE_GENERATION_FAILED");
     }

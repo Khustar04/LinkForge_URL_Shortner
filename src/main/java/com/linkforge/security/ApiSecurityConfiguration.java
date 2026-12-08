@@ -73,6 +73,7 @@ public class ApiSecurityConfiguration {
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/me", UrlController.URLS_PATH,
                                 UrlController.OWNED_URL_PATH).authenticated()
                         .requestMatchers(HttpMethod.POST, UrlController.URLS_PATH).authenticated()
+                        .requestMatchers(HttpMethod.DELETE, UrlController.OWNED_URL_PATH).authenticated()
                         .anyRequest().access(new MvcCompatibility(mappings)))
                 .build();
     }

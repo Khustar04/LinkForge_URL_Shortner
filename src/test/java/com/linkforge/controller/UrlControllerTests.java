@@ -1,5 +1,6 @@
 package com.linkforge.controller;
 
+import java.time.Clock;
 import java.time.Instant;
 
 import com.linkforge.entity.Url;
@@ -68,11 +69,15 @@ class UrlControllerTests {
     @MockitoBean
     private PlatformTransactionManager transactions;
 
+    @MockitoBean
+    private Clock clock;
+
     @BeforeEach
     void authenticateFixture() {
         when(decoder.decode("fixture-token")).thenReturn(Jwt.withTokenValue("fixture-token")
                 .header("alg", "HS256").subject("42").build());
         when(users.existsById(42L)).thenReturn(true);
+        when(clock.instant()).thenReturn(Instant.parse("2026-12-05T06:00:00Z"));
     }
 
     @Test
@@ -97,9 +102,22 @@ class UrlControllerTests {
                             "originalUrl": "https://example.com/blog/java",
                             "shortCode": "aB7xK9p",
                             "shortUrl": "https://go.example/aB7xK9p",
-                            "createdAt": "2026-12-05T06:00:00Z"
+                            "createdAt": "2026-12-05T06:00:00Z",
+                            "expiresAt": null,
+                            "status": "ACTIVE"
                         }
                         """, JsonCompareMode.STRICT));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"123", "true", "{}", "[]", "\"bad timestamp\"", "\"2027-01-01T00:00:00\""})
+    void rejectsInvalidExpirationWithoutPersistence(String expirationJson) throws Exception {
+        mockMvc.perform(authenticatedPost().contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"originalUrl\":\"https://example.com\",\"expiresAt\":" + expirationJson + "}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("INVALID_EXPIRATION"))
+                .andExpect(jsonPath("$.instance").value(ENDPOINT));
+        verifyNoInteractions(shortCodes, repository, transactions);
     }
 
     @ParameterizedTest
@@ -150,5 +168,16 @@ class UrlControllerTests {
 
     private static MockHttpServletRequestBuilder authenticatedPost() {
         return post(ENDPOINT).header(HttpHeaders.AUTHORIZATION, "Bearer fixture-token");
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"123", "true", "[]", "{}"})
+    void rejectsNonStringAliasJsonBeforePersistence(String aliasJson) throws Exception {
+        mockMvc.perform(authenticatedPost().contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"originalUrl\":\"https://example.com\",\"customAlias\":" + aliasJson + "}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.errorCode").value("MALFORMED_JSON"))
+                .andExpect(jsonPath("$.instance").value(ENDPOINT));
+        verifyNoInteractions(shortCodes, repository, transactions);
     }
 }

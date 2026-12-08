@@ -87,7 +87,7 @@ sequenceDiagram
     end
 ```
 
-Spring routing accepts seven Base62 characters in the short-code segment. A malformed route is a resource 404. The service revalidates a stored destination before returning it. If stored data is invalid, the handler returns a generic 500. A temporary redirect and `no-store` avoid instructing clients to remember a permanent destination. The redirect itself does not change the row.
+Spring routing accepts 3–16 ASCII letters, digits, hyphens, or underscores in the short-code segment. An unmatched route is a resource 404. The service revalidates a stored destination before returning it. If stored data is invalid, the handler returns a generic 500. A temporary redirect and `no-store` avoid instructing clients to remember a permanent destination. The redirect itself does not change the row.
 
 ## Collision retry and transactions
 
@@ -314,4 +314,129 @@ flowchart LR
 ```
 
 The public redirect does a code-only lookup and returns an empty body. The private API uses a separate query and never loads a foreign or anonymous link into its response.
+
+## V2 Phase 4 custom aliases
+
+```mermaid
+flowchart TD
+    Request["Authenticated POST /api/v1/urls"] --> Owner["Resolve JWT subject and check account exists"]
+    Owner --> URL["Validate originalUrl"]
+    URL --> Alias{"customAlias string present?"}
+    Alias -->|Omitted or null| Random["Draw a seven-character Base62 code and skip reserved names"]
+    Random --> RandomInsert["Insert in REQUIRES_NEW"]
+    RandomInsert -->|Code collision| Retry{"An insertion attempt remains?"}
+    Retry -->|Yes| Random
+    Retry -->|No| Exhausted["503 SHORT_CODE_GENERATION_FAILED"]
+    Alias -->|Present| Policy["Check reserved names and alias format"]
+    Policy -->|Invalid or reserved| Bad["400 INVALID_ALIAS or RESERVED_ALIAS"]
+    Policy -->|Valid| CustomInsert["Insert exact alias once in REQUIRES_NEW"]
+    CustomInsert -->|Code collision| Conflict["409 ALIAS_ALREADY_EXISTS"]
+    RandomInsert -->|Committed| Created["201 URL metadata"]
+    CustomInsert -->|Committed| Created
+```
+
+Jackson accepts a JSON string or null for `customAlias`. Other types reach the existing `MALFORMED_JSON` handler. Alias validation is separate from destination validation and preserves case and spelling. `AliasPolicy` keeps the allocation rules in one place. Comparison with reserved names uses `Locale.ROOT`. Lookup uses the format rule and retains case sensitivity. Random allocation allows five draws per insertion slot to skip reserved names and at most five insertion attempts.
+
+```mermaid
+sequenceDiagram
+    actor A as Account A
+    actor B as Account B
+    participant Service as UrlService
+    participant DB as PostgreSQL unique constraint
+    A->>Service: Request My-Link
+    B->>Service: Request My-Link
+    Service->>DB: Insert exact alias in transaction A
+    Service->>DB: Insert exact alias in transaction B
+    DB-->>Service: One insert commits
+    Service-->>A: Example winner receives 201
+    DB-->>Service: Other insert fails on urls_short_code_key and rolls back
+    Service-->>B: Example loser receives 409 ALIAS_ALREADY_EXISTS
+```
+
+Both paths use `urls.short_code`, the existing `VARCHAR(16)` column with the `C` collation. Every insert resolves the owner reference in its own transaction. PostgreSQL enforces the shared namespace, including collisions between old random codes and custom aliases. Only SQLSTATE `23505` from `urls_short_code_key` becomes an alias conflict. The custom path ends after that failure, while the random path can draw a different candidate. No schema change or alias flag is needed.
+
+```mermaid
+flowchart LR
+    Public["GET /{shortCode}"] --> MVC["Spring Security checks the selected MVC controller"]
+    MVC -->|RedirectController| Exact["Find exact short_code"]
+    MVC -->|Other protected controller| Denied["Apply its existing security rules"]
+    Exact --> Redirect["302 with exact Location, no-store and empty body"]
+    Private["GET /api/v1/urls/{shortCode}"] --> Verify["Verify Bearer token and existing account"]
+    Verify --> Scoped["Find by exact short_code and JWT owner ID"]
+    Scoped -->|Owned| Metadata["200 URL metadata with no-store"]
+    Scoped -->|No owned row| NotFound["404 URL_NOT_FOUND"]
+```
+
+Both route shapes use the same alias pattern. MVC checks the decoded segment, and Spring Security retains its firewall and handler-based public redirect decision. A protected controller at a matching root name keeps its existing authorization. The private route shares the controller's route constant with the security matcher and preserves filtering by owner. The application keeps public redirects for preexisting reserved codes when the redirect controller owns the route. Conventional infrastructure names, including Springdoc's `swagger-ui` and `v3` prefixes, are reserved for new allocation.
+
+## V2 Phase 5 link lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> ACTIVE
+    ACTIVE --> EXPIRED: expiresAt is reached
+    ACTIVE --> DELETED: owner requests deletion
+    EXPIRED --> DELETED: owner requests deletion
+    DELETED --> DELETED: repeated DELETE
+```
+
+The shared UTC clock supplies the current time. The service derives status from the timestamps whenever needed. Deletion takes precedence over expiration. Expiration begins at exact equality and requires no scheduled task. The application normalizes dates with explicit offsets to UTC and truncates them to microseconds before checking the future boundary. Expiration is bounded to 3,650 days ahead. Each insertion attempt keeps the same normalized expiration and owner. For an expiring link, the service checks time again after the insert flush so a wait on the database can still cause a rollback before commit.
+
+```mermaid
+flowchart TD
+    Request["Public GET /{shortCode}"] --> Lookup["Exact case-sensitive code lookup"]
+    Lookup --> Found{"Row exists?"}
+    Found -->|No| Missing["404 URL_NOT_FOUND"]
+    Found -->|Yes| Deleted{"deleted_at is set?"}
+    Deleted -->|Yes| GoneDeleted["410 URL_DELETED, no-store"]
+    Deleted -->|No| Expired{"expires_at is set and now is at or past it?"}
+    Expired -->|Yes| GoneExpired["410 URL_EXPIRED, no-store"]
+    Expired -->|No| Redirect["Validate destination, then return 302 with exact Location"]
+```
+
+Spring Security keeps the existing controller-aware public rule. Lifecycle errors omit the destination, owner, and Location header. A redirect already delivered before a concurrent deletion cannot be taken back.
+
+```mermaid
+sequenceDiagram
+    actor Owner
+    participant Security as Spring Security
+    participant Service as UrlService
+    participant DB as PostgreSQL
+    Owner->>Security: DELETE /api/v1/urls/{code} with Bearer token
+    Security->>Service: Verified owner ID and code
+    Service->>DB: Check account exists
+    Service->>DB: Set deleted_at by exact code and owner where deleted_at is null
+    alt One row updated
+        DB-->>Service: Deletion recorded
+        Service-->>Owner: 204 No Content
+    else No row updated
+        Service->>DB: Check whether the same owner holds the code
+        alt Already deleted by owner
+            Service-->>Owner: 204 No Content and timestamp preserved
+        else No owned row
+            Service-->>Owner: 404 URL_NOT_FOUND
+        end
+    end
+```
+
+The conditional update and fallback ownership check run in one transaction. Concurrent updates contend on the same row. Once the first update commits, PostgreSQL rechecks the waiting update's predicate, so a later request cannot overwrite the first timestamp. Private listings and their counts use the same owner and undeleted-row predicates. One clock snapshot supplies the status of every item in the returned page. Private detail includes an owned expired link and hides deleted rows.
+
+```mermaid
+erDiagram
+    USERS |o..o{ URLS : owns
+    USERS {
+        bigint id PK
+    }
+    URLS {
+        bigint id PK
+        bigint user_id FK "Null for legacy rows"
+        varchar short_code UK "Shared case-sensitive namespace"
+        text original_url
+        timestamptz created_at
+        timestamptz expires_at "Nullable"
+        timestamptz deleted_at "Nullable"
+    }
+```
+
+Flyway V4 adds both timestamp columns as nullable, preserving the ownership relationship, index, and existing uniqueness rule. A retained row reserves its short code even after expiration or deletion. Reassigning that code could send someone following an old link to a different destination. Future retention planning needs to balance stored destination data and continued code reservation. A future redirect cache must expire entries on time and invalidate them on deletion. Future analytics should classify 302 and 410 separately.
 

@@ -47,7 +47,7 @@ class RedirectControllerTests {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/small", "/toolong1", "/abc-123", "/abc_123"})
+    @ValueSource(strings = {"/ab", "/abcdefghijklmnopq", "/abc.123", "/abc+123"})
     void malformedPathsDoNotReachService(String path) throws Exception {
         mvc.perform(get(path)).andExpect(status().isNotFound());
         verifyNoInteractions(service);

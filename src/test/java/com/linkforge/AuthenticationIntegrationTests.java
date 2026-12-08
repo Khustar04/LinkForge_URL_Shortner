@@ -1,5 +1,6 @@
 package com.linkforge;
 
+import java.net.URI;
 import java.time.Clock;
 import java.time.Instant;
 import java.util.List;
@@ -153,7 +154,12 @@ class AuthenticationIntegrationTests {
         problem(mvc.perform(get("/future1")), 401, "AUTHENTICATION_REQUIRED", "/future1");
         problem(mvc.perform(get("/future1").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)),
                 403, "ACCESS_DENIED", "/future1");
-        problem(mvc.perform(get("/no-such-route")), 404, "RESOURCE_NOT_FOUND", "/no-such-route");
+        problem(mvc.perform(get("/future-house")), 401, "AUTHENTICATION_REQUIRED", "/future-house");
+        problem(mvc.perform(get("/future-house").header(HttpHeaders.AUTHORIZATION, "Bearer " + token)),
+                403, "ACCESS_DENIED", "/future-house");
+        mvc.perform(get(URI.create("/future%2Dhouse"))).andExpect(status().isUnauthorized());
+        problem(mvc.perform(get("/no.such.route")), 404, "RESOURCE_NOT_FOUND", "/no.such.route");
+        problem(mvc.perform(get("/no-such-route")), 404, "URL_NOT_FOUND", "/no-such-route");
     }
 
     @Test
@@ -241,7 +247,7 @@ class AuthenticationIntegrationTests {
     @RestController
     static class PrivateProbe {
 
-        @GetMapping("/future1")
+        @GetMapping({"/future1", "/future-house"})
         String probe() {
             return "must stay private";
         }
