@@ -11,6 +11,7 @@ import com.linkforge.service.CurrentAccountService;
 import com.linkforge.service.UrlService;
 import com.linkforge.util.ShortCodeGenerator;
 import org.junit.jupiter.api.Test;
+import com.linkforge.cache.RedirectCache;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -71,6 +72,9 @@ class UrlControllerTests {
 
     @MockitoBean
     private Clock clock;
+
+    @MockitoBean
+    private RedirectCache redirectCache;
 
     @BeforeEach
     void authenticateFixture() {

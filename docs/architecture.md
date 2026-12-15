@@ -1,4 +1,4 @@
-﻿# LinkForge architecture
+# LinkForge architecture
 
 ## System
 
@@ -438,5 +438,87 @@ erDiagram
     }
 ```
 
-Flyway V4 adds both timestamp columns as nullable, preserving the ownership relationship, index, and existing uniqueness rule. A retained row reserves its short code even after expiration or deletion. Reassigning that code could send someone following an old link to a different destination. Future retention planning needs to balance stored destination data and continued code reservation. A future redirect cache must expire entries on time and invalidate them on deletion. Future analytics should classify 302 and 410 separately.
+Flyway V4 adds both timestamp columns as nullable, preserving the ownership relationship, index, and existing uniqueness rule. A retained row reserves its short code even after expiration or deletion. Reassigning that code could send someone following an old link to a different destination. Future retention planning needs to balance stored destination data and continued code reservation. Future analytics should classify 302 and 410 separately.
+
+
+## V2 Phase 6 redirect cache
+
+```mermaid
+flowchart LR
+    Client --> Security["Spring Security"]
+    Security --> Public["Public redirect"]
+    Security --> Private["Authenticated management"]
+    Public --> Service["UrlService and striped coordination"]
+    Service --> Redis["Optional internal Redis"]
+    Service --> PG["Authoritative PostgreSQL"]
+    Private --> PG
+```
+
+### Cache hit
+
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant S as URL service
+    participant R as Redis
+    C->>S: GET /shortCode
+    S->>S: Acquire code stripe
+    S->>R: Read value and positive PTTL
+    R-->>S: JSON for current generation
+    S->>S: Validate destination and expiration against UTC clock
+    S-->>C: 302 and no-store
+```
+
+### Cache miss
+
+```mermaid
+sequenceDiagram
+    participant S as URL service
+    participant R as Redis
+    participant P as PostgreSQL
+    S->>R: Read code
+    R-->>S: Miss or unusable entry
+    S->>P: Resolve exact code
+    P-->>S: Authoritative URL and lifecycle fields
+    opt Active valid destination
+        S->>R: Atomic SET with finite PXAT
+    end
+    S->>S: Return existing redirect or lifecycle outcome
+```
+
+The exact code is appended to `linkforge:redirect:v1:`. The JSON holds only `originalUrl`, nullable `expiresAt`, and random process `generation`. All responses still use the same URL validation. Redis TTL keeps temporary copies finite. The service floors the earlier of the link expiration and the configured cache deadline to milliseconds and uses an absolute Redis expiration to avoid extending lifetime during a network delay. Missing or nonpositive Redis TTL is a miss. Link expiration is a separate PostgreSQL lifecycle field, checked again on cached reads. Reached expiration forces a database lookup so deletion keeps precedence.
+
+### Deletion
+
+```mermaid
+sequenceDiagram
+    participant O as Owner
+    participant S as URL service
+    participant P as PostgreSQL
+    participant R as Redis
+    O->>S: Authenticated DELETE
+    S->>S: Acquire code stripe
+    S->>P: Verify owner and perform conditional update
+    P-->>S: Commit
+    S->>R: Delete cached copy
+    S->>S: Release stripe
+    S-->>O: 204
+```
+
+The lookup and fill hold one of 256 stripes until completion. A delete acquires that same stripe before its database work and holds it through commit and invalidation. A fill that read before deletion finishes before the delete can invalidate it. A later fill reads the deleted database row. Rollbacks and rejected deletes do not evict. A redirect already resolved before deletion can still reach its client.
+
+### Redis outage
+
+```mermaid
+flowchart TD
+    A["Redis command fails"] --> B["Disable cache for this process"]
+    B --> C["Use authoritative PostgreSQL"]
+    C --> D["Redis returns while bypass remains"]
+    D --> E["Restart LinkForge with fresh generation"]
+    E --> F["Old entries become misses"]
+```
+
+A read, write, or invalidation failure starts process-wide bypass. A committed delete remains successful. Lettuce automatic reconnection and disconnected command queuing are disabled. A Redis server becoming available or answering PING never clears bypass. Restart uses a fresh generation so any old finite entries are ignored. During normal operation a valid hit can serve even while PostgreSQL is unavailable. A database miss continues to surface the existing PostgreSQL error contract.
+
+This consistency model assumes one LinkForge process writing URL lifecycle state, one standalone Redis authority, and synchronized clocks. Parallel application instances, direct database writes and restores, or Redis failover to previously acknowledged stale data need additional coordination. Use PostgreSQL-only mode in those deployments until that is addressed. No Flyway migration is needed. Future rate limiting needs a separate consistency and failure policy because cache bypass deliberately favors PostgreSQL redirects.
 

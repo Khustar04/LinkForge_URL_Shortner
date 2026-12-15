@@ -5,6 +5,7 @@ import java.time.Instant;
 import java.time.ZoneOffset;
 import java.util.Optional;
 
+import com.linkforge.cache.RedirectCache;
 import com.linkforge.dto.CreateUrlResponse;
 import com.linkforge.entity.LinkStatus;
 import com.linkforge.entity.Url;
@@ -71,10 +72,13 @@ class UrlServiceTests {
 
     private UrlService service;
 
+    @Mock
+    private RedirectCache redirectCache;
+
     @BeforeEach
     void createService() {
         service = new UrlService(repository, shortCodes, accounts, transactions,
-                Clock.fixed(CREATED_AT, ZoneOffset.UTC), "https://links.example/prefix/");
+                Clock.fixed(CREATED_AT, ZoneOffset.UTC), redirectCache, "https://links.example/prefix/");
     }
 
     @Test
@@ -120,7 +124,7 @@ class UrlServiceTests {
             "https://links.example?query=1", "https://links.example#anchor"})
     void rejectsInvalidBaseUrls(String baseUrl) {
         assertThatThrownBy(() -> new UrlService(repository, shortCodes, accounts, transactions,
-                Clock.fixed(CREATED_AT, ZoneOffset.UTC), baseUrl))
+                Clock.fixed(CREATED_AT, ZoneOffset.UTC), redirectCache, baseUrl))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("app.base-url");
     }
@@ -176,7 +180,7 @@ class UrlServiceTests {
         var clock = mock(Clock.class);
         var expiration = CREATED_AT.plusSeconds(1);
         when(clock.instant()).thenReturn(CREATED_AT, CREATED_AT, expiration);
-        var shortLived = new UrlService(repository, shortCodes, accounts, transactions, clock, "https://links.example");
+        var shortLived = new UrlService(repository, shortCodes, accounts, transactions, clock, redirectCache, "https://links.example");
         var tx = new SimpleTransactionStatus();
         when(transactions.getTransaction(any())).thenReturn(tx);
         when(accounts.reference(OWNER_ID)).thenReturn(owner);

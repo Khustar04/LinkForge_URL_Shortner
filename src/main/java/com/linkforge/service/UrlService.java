@@ -6,6 +6,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 
+import com.linkforge.cache.RedirectCache;
 import com.linkforge.dto.CreateUrlResponse;
 import com.linkforge.dto.UrlPageResponse;
 import com.linkforge.entity.LinkStatus;
@@ -29,11 +30,16 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 @Service
 public class UrlService {
 
+    private static final Logger LOG = LoggerFactory.getLogger(UrlService.class);
     private static final int MAX_URL_LENGTH = 2048;
     private static final int MAX_INSERT_ATTEMPTS = 5;
     private static final int MAX_RANDOM_DRAWS_PER_ATTEMPT = 5;
@@ -47,16 +53,20 @@ public class UrlService {
     private final ShortCodeGenerator shortCodes;
     private final CurrentAccountService accounts;
     private final TransactionTemplate insertTransaction;
+    private final TransactionTemplate deleteTransaction;
+    private final RedirectCache redirectCache;
     private final Clock clock;
     private final String baseUrl;
 
     public UrlService(UrlRepository repository, ShortCodeGenerator shortCodes,
                       CurrentAccountService accounts, PlatformTransactionManager transactionManager, Clock clock,
-                      @Value("${app.base-url}") String baseUrl) {
+                      RedirectCache redirectCache, @Value("${app.base-url}") String baseUrl) {
         this.repository = repository;
         this.shortCodes = shortCodes;
         this.accounts = accounts;
         this.clock = clock;
+        this.redirectCache = redirectCache;
+        this.deleteTransaction = new TransactionTemplate(transactionManager);
         this.insertTransaction = new TransactionTemplate(transactionManager);
         this.insertTransaction.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
         this.baseUrl = normalizeBaseUrl(baseUrl);
@@ -159,8 +169,42 @@ public class UrlService {
         return metadata(link, clock.instant());
     }
 
-    @Transactional
     public void deleteOwned(long ownerId, String shortCode) {
+        if (!redirectCache.usable()) {
+            deleteTransaction.executeWithoutResult(status -> markDeleted(ownerId, shortCode));
+            return;
+        }
+        requireLookupFormat(shortCode);
+        var lock = redirectCache.stripe(shortCode);
+        lock.lock();
+        try {
+            if (TransactionSynchronizationManager.isActualTransactionActive()) {
+                // Keep the stripe through an enclosing transaction's commit or rollback.
+                deleteTransaction.executeWithoutResult(status -> markDeleted(ownerId, shortCode));
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+
+                    @Override
+                    public void afterCommit() {
+                        redirectCache.invalidate(shortCode);
+                    }
+
+                    @Override
+                    public void afterCompletion(int status) {
+                        lock.unlock();
+                    }
+
+                });
+                lock.lock();
+                return;
+            }
+            deleteTransaction.executeWithoutResult(status -> markDeleted(ownerId, shortCode));
+            redirectCache.invalidate(shortCode);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void markDeleted(long ownerId, String shortCode) {
         accounts.requireExisting(ownerId);
         requireLookupFormat(shortCode);
         Instant deletedAt = clock.instant().truncatedTo(ChronoUnit.MICROS);
@@ -195,6 +239,33 @@ public class UrlService {
 
     public URI resolveOriginalUrl(String shortCode) {
         requireLookupFormat(shortCode);
+        if (!redirectCache.usable() || TransactionSynchronizationManager.isActualTransactionActive()) {
+            LOG.debug("Redirect cache bypass");
+            return resolveFromDatabase(shortCode, false);
+        }
+        var lock = redirectCache.stripe(shortCode);
+        lock.lock();
+        try {
+            var cached = redirectCache.lookup(shortCode);
+            if (cached != null && cached.activeAt(clock.instant())) {
+                try {
+                    URI destination = validateOriginalUrl(cached.originalUrl());
+                    if (redirectCache.usable() && cached.activeAt(clock.instant())) {
+                        LOG.debug("Redirect cache hit");
+                        return destination;
+                    }
+                } catch (IllegalArgumentException e) {
+                    LOG.debug("Redirect cache invalid destination");
+                }
+            }
+            return resolveFromDatabase(shortCode, true);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private URI resolveFromDatabase(String shortCode, boolean populateCache) {
+        LOG.debug("Redirect PostgreSQL lookup");
         Url url = repository.findByShortCode(shortCode).orElseThrow(UrlNotFoundException::new);
         LinkStatus status = url.statusAt(clock.instant());
         if (status == LinkStatus.DELETED) {
@@ -203,7 +274,11 @@ public class UrlService {
         if (status == LinkStatus.EXPIRED) {
             throw new UrlLifecycleException(Reason.URL_EXPIRED);
         }
-        return validateOriginalUrl(url.getOriginalUrl());
+        URI destination = validateOriginalUrl(url.getOriginalUrl());
+        if (populateCache) {
+            redirectCache.store(shortCode, new RedirectCache.Entry(url.getOriginalUrl(), url.getExpiresAt()));
+        }
+        return destination;
     }
 
     private static void requireLookupFormat(String code) {

@@ -1,6 +1,6 @@
 # LinkForge
 
-**V2 Phase 5 — Link lifecycle**
+**V2 Phase 6 — Redis redirect cache**
 
 LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQL and gives each one a short link. Following a short link returns a temporary redirect to the original destination.
 
@@ -349,6 +349,74 @@ If the wrapper cannot use the cache or download Maven, select JDK 21 and invoke 
 
 [GitHub Actions](.github/workflows/ci.yml) uses Java 21 and a PostgreSQL 18.7 service with throwaway job credentials. Those credentials exist only to initialize and use the service container for one job. Application credentials remain private and are never needed by CI.
 
+## V2 Phase 6 Redis redirect caching
+
+Redis is an optional in-memory cache. A public redirect checks Redis first. A usable hit avoids the PostgreSQL lookup. A miss reads PostgreSQL and stores only an active link with a valid destination. Missing, expired, deleted, and invalid links are never cached. Private endpoints and authentication always use their existing paths. The HTTP response contract is unchanged, including `Cache-Control: no-store`.
+
+| Environment variable | Default and supported values |
+| --- | --- |
+| `REDIS_CACHE_ENABLED` | `false`. Enable explicitly with `true` |
+| `REDIS_HOST` | `localhost`. Must be nonblank. |
+| `REDIS_PORT` | `6379` (1–65535) |
+| `REDIS_PASSWORD` | Empty for isolated local development. Supply through the environment when needed |
+| `REDIS_DATABASE` | `0`. Must be nonnegative and available on the server |
+| `REDIS_CONNECT_TIMEOUT` | `200ms` (1ms–2s) |
+| `REDIS_TIMEOUT` | `200ms` (1ms–2s) |
+| `REDIS_CACHE_TTL_SECONDS` | `300` (1–3600) |
+
+### Windows setup
+
+Use an existing Docker installation in engine mode. This digest identifies the Redis 8.12.2 image used for verification.
+
+```powershell
+docker version
+docker run -d --name linkforge-redis -p 127.0.0.1:6379:6379 redis@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030
+docker exec linkforge-redis redis-cli PING
+docker stop linkforge-redis
+docker start linkforge-redis
+docker restart linkforge-redis
+```
+
+Expect `PONG` when Redis is ready. Unauthenticated Redis is for isolated loopback development only. Add `REDIS_CACHE_ENABLED=true` to the IntelliJ run configuration environment or set it in the PowerShell session that launches LinkForge. Keep existing database and JWT environment settings. Set the flag to `false` for PostgreSQL-only startup. If connection failures trigger bypass, check Docker, port mapping, credentials, and `PING`, then restart **LinkForge** to create a fresh cache generation. Redis recovery by itself leaves the running application in bypass.
+
+```powershell
+$env:REDIS_CACHE_ENABLED = 'true'
+$env:REDIS_HOST = '127.0.0.1'
+.\mvnw.cmd spring-boot:run
+```
+
+### Verification
+
+Run the baseline suite with the dedicated PostgreSQL test database as usual. Run the Redis suite separately with the same test database and a **dedicated** local Redis instance. The explicit test fails if the Redis test port is absent or its server cannot be reached. CI runs both commands.
+
+```powershell
+.\mvnw.cmd -B clean verify
+$env:TEST_REDIS_PORT = '6379'
+.\mvnw.cmd -B "-Dtest=RedisRedirectIT" test
+```
+
+In Postman, disable automatic redirect following. Create a permanent custom alias, request its public URL twice, and expect the same empty 302 with exact `Location`. Enable DEBUG for `com.linkforge.cache` and `com.linkforge.service.UrlService` to compare cache events with PostgreSQL lookups. The integration suite also verifies the repository lookup count directly. Inspect your own keys in local Redis only.
+
+```powershell
+docker exec linkforge-redis redis-cli --scan --pattern 'linkforge:redirect:v1:*'
+docker exec linkforge-redis redis-cli PTTL 'linkforge:redirect:v1:your-test-alias'
+docker exec linkforge-redis redis-cli DEL 'linkforge:redirect:v1:your-test-alias'
+```
+
+Repeat with a short-lived link and compare its lower PTTL. Warm a permanent link, attempt deletion as a different owner, then delete as its owner and verify public 410. Stop your isolated Redis instance, delete a warmed fixture, restore Redis, and check the 410 again before and after restarting LinkForge. Use only disposable links for these experiments.
+
+To measure performance, use the same dataset, JVM, database, request sequence, and concurrency for enabled and disabled runs. Warm the JVM separately from cache priming. Record database lookup counts, errors, and median and tail latency for matched request counts. PostgreSQL lookup reduction alone does not establish a latency improvement.
+
+
+
+## V2 Phase 6 verification
+
+- Windows Maven Wrapper clean verify passed 265 tests with zero failures, errors, or skips, including the 259-test Phase 5 baseline.
+- The explicitly selected Redis suite passed 4 tests with zero failures, errors, or skips. The environment used Java 21.0.11, Maven 3.9.15, PostgreSQL 18.7, and Redis 8.12.2.
+- A real cache miss followed by a hit made one PostgreSQL repository lookup across two redirects. No latency benchmark was run.
+- Packaged live checks passed against disposable PostgreSQL and Redis. They covered startup during a Redis outage, exact redirects, shortened TTL, authorized invalidation, and an intentionally restored stale entry that remained unusable before and after restarting LinkForge.
+- Hosted CI execution remains unverified.
+
 ## V2 Phase 5 verification
 
 - Windows Maven Wrapper clean verify passed 259 tests with zero failures, errors, or skips.
@@ -407,7 +475,8 @@ API errors omit database diagnostics, stack traces, submitted destinations, and 
 - **V2 Phase 2** implements email/password login, HS256 access tokens, and the protected current-user API.
 - **V2 Phase 3** requires authentication for URL creation and adds owner-only detail and paginated listing. Legacy links keep their public redirects.
 - **V2 Phase 4** adds immutable custom aliases in the shared short-code namespace.
-- **V2 Phase 5** adds optional expiration and owner-only soft deletion. A future retention policy must account for retained destinations and link rows while keeping old codes reserved. A future redirect cache must respect expiration and invalidate entries on deletion. Future analytics should distinguish successful redirects from 410 responses.
+- **V2 Phase 5** adds optional expiration and owner-only soft deletion. A future retention policy must account for retained destinations and link rows while keeping old codes reserved. Future analytics should distinguish successful redirects from 410 responses.
+- **V2 Phase 6** adds optional lifecycle-aware Redis caching for public redirects.
 - **V3, planned** — evaluate operational monitoring and abuse controls before wider use.
 
 The explicit HTTP 409 response reveals account existence. The application has no email verification, MFA, registration or login rate limiting, refresh tokens, or immediate per-token revocation. Use HTTPS outside local development. Reusing the same signing key across restarts preserves unexpired tokens. Replacing the key invalidates tokens issued under the old key, so a deployed service needs an explicit rotation and reauthentication strategy. This is a local portfolio backend. CI runs the build and tests only.
