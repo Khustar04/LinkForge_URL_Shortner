@@ -520,5 +520,98 @@ flowchart TD
 
 A read, write, or invalidation failure starts process-wide bypass. A committed delete remains successful. Lettuce automatic reconnection and disconnected command queuing are disabled. A Redis server becoming available or answering PING never clears bypass. Restart uses a fresh generation so any old finite entries are ignored. During normal operation a valid hit can serve even while PostgreSQL is unavailable. A database miss continues to surface the existing PostgreSQL error contract.
 
-This consistency model assumes one LinkForge process writing URL lifecycle state, one standalone Redis authority, and synchronized clocks. Parallel application instances, direct database writes and restores, or Redis failover to previously acknowledged stale data need additional coordination. Use PostgreSQL-only mode in those deployments until that is addressed. No Flyway migration is needed. Future rate limiting needs a separate consistency and failure policy because cache bypass deliberately favors PostgreSQL redirects.
+This consistency model assumes one LinkForge process writing URL lifecycle state, one standalone Redis authority, and synchronized clocks. Parallel application instances, direct database writes and restores, or Redis failover to previously acknowledged stale data need additional coordination. Use PostgreSQL-only mode in those deployments until that is addressed. No Flyway migration is needed. Rate limiting has its own failure policy.
+
+
+## Phase 7 request limits
+
+### Request flow
+
+```mermaid
+flowchart LR
+    Security[Spring Security] --> MVC[Selected MVC handler]
+    MVC --> Policy{Initial request with policy?}
+    Policy -->|No| Controller
+    Policy -->|Yes| Lua[Consume quota]
+    Lua -->|Allowed| Controller
+    Lua -->|Exhausted| Reject[429 with Retry-After]
+    Lua -->|Unavailable| Outage[Apply endpoint outage policy]
+```
+
+An MVC preHandle interceptor runs after JWT verification and authorization. It matches the actual controller, method and verb. A request marker and dispatcher check exclude duplicate execution. Rejection ends processing before JSON binding, BCrypt, repository access and redirect caching.
+
+### Atomic quota consumption
+
+```mermaid
+flowchart TD
+    Start[Read PTTL in Lua] --> State{Counter state}
+    State -->|Missing| First[SET 1 PX window]
+    State -->|Invalid| Failure[Unavailable decision]
+    State -->|Valid| Count{Below maximum?}
+    Count -->|Yes| Increment[INCR preserving TTL]
+    Count -->|No| Reject[Reject without writes]
+    First --> Result[Decision, remaining count, milliseconds]
+    Increment --> Result
+    Reject --> Result
+```
+
+Redis executes the short single-key script atomically. Separate INCR and EXPIRE commands could leave a permanent key if the client fails between them. SET with PX starts the window and subsequent INCR preserves its deadline. A persistent key is quarantined as invalid with a finite window. Corruption follows the outage policy until expiry. Counter keys use `linkforge:ratelimit:v1:<policy>:<ip|user>:<identity>`. IP identity is lowercase hexadecimal address bytes, with IPv4-mapped IPv6 normalized to IPv4. Redis counters survive an ordinary application restart while their TTL lasts.
+
+Fixed windows need one integer per active identity and policy. A burst just before and after a boundary can approach twice the quota. Sliding windows track a moving interval, token buckets replenish an allowance for controlled bursts, and leaky buckets drain work at a steady rate. The fixed window keeps storage and admission logic simple for this phase.
+
+### Login abuse prevention
+
+```mermaid
+sequenceDiagram
+    Client->>MVC: POST login
+    MVC->>Redis: Consume login quota by socket IP
+    alt Exhausted
+        MVC-->>Client: 429
+    else Available and allowed
+        MVC->>LoginService: Parse body and verify credentials
+        LoginService-->>Client: Success or credential error
+    else Unavailable
+        MVC-->>Client: 503
+    end
+```
+
+### User identity
+
+```mermaid
+flowchart LR
+    Token[Bearer token] --> Check{Verified?}
+    Check -->|No| Unauthorized[401]
+    Check -->|Yes| Subject[Immutable subject]
+    Subject --> Counter[Policy and subject counter]
+    Counter -->|Admitted| Owner[Account and ownership checks]
+```
+
+### Redis failure policies
+
+```mermaid
+flowchart TD
+    Failure[No trustworthy decision] --> Sensitive[Registration, login, creation]
+    Sensitive --> Closed[503 RATE_LIMITER_UNAVAILABLE]
+    Failure --> Other[Private reads, deletion, public redirects]
+    Other --> Open[Continue normal checks]
+    Failure --> Reset[Reset limiter connection after transport failure]
+    Reset --> Later[Later request after cooldown]
+```
+
+Closing expensive writes protects resources during outages. Continuing reads and deletion preserves access and lets owners disable links. A lost reply may consume an attempt. There is no automatic replay. A later request may reconnect after one second. Invalid counter state is handled per key. Service diagnostics log the policy and decision without request data.
+
+### System architecture
+
+```mermaid
+flowchart TD
+    Client --> Security --> MVC
+    MVC --> Limiter[Rate limiter]
+    Limiter -->|Independent connection| Counters[Redis counters]
+    MVC -->|Admitted| Controllers --> Services
+    Services --> PostgreSQL
+    Services -->|Public redirects| Cache[Redirect cache]
+    Cache --> Entries[Redis redirect entries]
+```
+
+The limiter copies the existing standalone configuration and shares Lettuce resources and bounded timeouts. Its connection can reset independently of the cache. Rate counters use their own TTL and omit the cache generation. The cache keeps its restart-only recovery, absolute link deadlines, striped locks and post-commit eviction. Both namespaces share Redis capacity. Eviction and data loss can weaken quotas. The existing single-application cache consistency limit still applies. V1–V4 remain the complete database schema.
 

@@ -56,4 +56,6 @@ jobs:
           TEST_DB_USERNAME: linkforge_ci
           TEST_DB_PASSWORD: linkforge-ci-disposable
           TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
-        run: sh ./mvnw -B -Dtest=RedisRedirectIT test
+        run: |
+          sh ./mvnw -B -Dtest=RedisRedirectIT test
+          sh ./mvnw -B -Dtest=RateLimitIT test

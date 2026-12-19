@@ -1,6 +1,6 @@
 # LinkForge
 
-**V2 Phase 6 — Redis redirect cache**
+**V2 Phase 7 — Redis request limits**
 
 LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQL and gives each one a short link. Following a short link returns a temporary redirect to the original destination.
 
@@ -349,6 +349,61 @@ If the wrapper cannot use the cache or download Maven, select JDK 21 and invoke 
 
 [GitHub Actions](.github/workflows/ci.yml) uses Java 21 and a PostgreSQL 18.7 service with throwaway job credentials. Those credentials exist only to initialize and use the service container for one job. Application credentials remain private and are never needed by CI.
 
+## V2 Phase 7 request limits
+
+Authentication identifies the caller. Rate limiting bounds how often the caller can reach expensive operations, including BCrypt and link creation. Enable it explicitly with `RATE_LIMIT_ENABLED=true` (default false). `RATE_LIMIT_WINDOW_SECONDS` defaults to 60 and accepts 1–86400. Each maximum accepts 1–1000000. All four combinations of the cache and limiter switches are supported.
+
+| Method and path | Identity | Requests per window | Variable | Redis unavailable |
+| --- | --- | ---: | --- | --- |
+| POST /api/v1/auth/register | IP | 5 | RATE_LIMIT_REGISTER_MAX_REQUESTS | 503 |
+| POST /api/v1/auth/login | IP | 5 | RATE_LIMIT_LOGIN_MAX_REQUESTS | 503 |
+| POST /api/v1/urls | User | 20 | RATE_LIMIT_CREATE_MAX_REQUESTS | 503 |
+| GET /api/v1/urls | User | 60 | RATE_LIMIT_LIST_MAX_REQUESTS | Continue |
+| GET /api/v1/urls/{shortCode} | User | 60 | RATE_LIMIT_DETAILS_MAX_REQUESTS | Continue |
+| DELETE /api/v1/urls/{shortCode} | User | 20 | RATE_LIMIT_DELETE_MAX_REQUESTS | Continue |
+| GET /{shortCode} | IP | 120 | RATE_LIMIT_REDIRECT_MAX_REQUESTS | Continue |
+| GET /api/v1/health and GET /api/v1/auth/me | — | Unlimited | — | Continue |
+
+The first admitted request starts the fixed window for that policy and identity. The smaller authentication quotas limit password work, writes have a moderate budget, and reads have more room. These initial values require workload-specific tuning. A selected request consumes quota before body parsing, including malformed JSON, bad credentials, validation failures, unknown aliases and business conflicts. Success never resets the counter. Security rejects missing or invalid credentials first. Unmatched paths and unsupported methods retain their MVC errors. Once exhausted, the limit takes precedence over controller validation, redirects and lifecycle errors.
+
+A rejection returns 429 `RATE_LIMIT_EXCEEDED` with `Retry-After` rounded up to at least one second. An unavailable decision for registration, login or creation returns 503 `RATE_LIMITER_UNAVAILABLE`. Both use path-only ProblemDetail, no-store and no Location. Other operations continue with normal ownership and lifecycle checks. A Redis timeout can consume quota even if the result is lost. LinkForge never replays that attempt. After a one-second cooldown a later request can reconnect. The redirect cache retains its separate process-wide bypass until restart.
+
+Public quotas use the direct socket peer. Forwarding headers are ignored. Clients behind NAT share a quota, while rotating addresses can evade IP limits. Behind a proxy, deploy trusted source restrictions and strip spoofable headers at the boundary before configuring trusted address resolution. Without that setup the proxy itself shares one quota. User quotas use the verified JWT subject across tokens, aliases and query strings.
+
+### Local limiter checks
+
+Use a dedicated loopback Redis as described below. Set the same variables in IntelliJ under **Run → Edit Configurations → Environment variables** or in PowerShell. Keep the existing PostgreSQL and JWT settings.
+
+```powershell
+$env:RATE_LIMIT_ENABLED = 'true'
+$env:RATE_LIMIT_WINDOW_SECONDS = '15'
+$env:RATE_LIMIT_LOGIN_MAX_REQUESTS = '2'
+$env:RATE_LIMIT_CREATE_MAX_REQUESTS = '1'
+$env:RATE_LIMIT_REDIRECT_MAX_REQUESTS = '3'
+.\mvnw.cmd spring-boot:run
+```
+
+In Postman disable redirect following. Send two failed logins, then a third with a changed forwarding header. Expect 401, 401, then 429. Inspect the countdown and retry after expiry. Create one link per account and verify a renewed token for the first account still receives 429 during its window. Request four valid aliases from one peer and confirm the fourth response has no Location. On an isolated instance, stop Redis and verify 503 on login while public redirects and authorized deletion continue. Restore Redis, allow the cooldown to pass and repeat. Check that the deleted link still returns 410.
+
+```powershell
+docker exec linkforge-redis redis-cli --scan --pattern 'linkforge:ratelimit:v1:*'
+docker exec linkforge-redis redis-cli GET 'linkforge:ratelimit:v1:login:ip:7f000001'
+docker exec linkforge-redis redis-cli PTTL 'linkforge:ratelimit:v1:login:ip:7f000001'
+```
+
+For automated verification use a dedicated PostgreSQL test database and a dedicated Redis test service. Set `TEST_REDIS_PORT` to its loopback port. The Redis suites run separately from standard verification. Run from the project directory.
+
+```powershell
+$env:RATE_LIMIT_ENABLED = 'false'
+$env:REDIS_CACHE_ENABLED = 'false'
+.\mvnw.cmd -B clean verify
+.\mvnw.cmd -B "-Dtest=RedisRedirectIT" test
+.\mvnw.cmd -B "-Dtest=RateLimitIT" test
+```
+
+Before production use, enable limits explicitly, restrict Redis network and credential access, plan capacity and eviction, verify proxy topology, and tune quotas against actual traffic. Shared Redis memory pressure, eviction, failover and data loss can shorten windows. A counter key encodes the client address reversibly. Treat it as sensitive operational data.
+
+
 ## V2 Phase 6 Redis redirect caching
 
 Redis is an optional in-memory cache. A public redirect checks Redis first. A usable hit avoids the PostgreSQL lookup. A miss reads PostgreSQL and stores only an active link with a valid destination. Missing, expired, deleted, and invalid links are never cached. Private endpoints and authentication always use their existing paths. The HTTP response contract is unchanged, including `Cache-Control: no-store`.
@@ -408,6 +463,10 @@ Repeat with a short-lived link and compare its lower PTTL. Warm a permanent link
 To measure performance, use the same dataset, JVM, database, request sequence, and concurrency for enabled and disabled runs. Warm the JVM separately from cache priming. Record database lookup counts, errors, and median and tail latency for matched request counts. PostgreSQL lookup reduction alone does not establish a latency improvement.
 
 
+
+## V2 Phase 7 verification
+
+On Windows with Java 21.0.11, Maven 3.9.15, PostgreSQL 18.7 and Redis 8.12.2, clean verify passed 273 cases, RedisRedirectIT passed 4 and RateLimitIT passed 5. All 282 passed with zero failures, errors or skips. A packaged run admitted three of nine concurrent redirects under a quota of three. It verified quota expiry, cross-account isolation, independent recovery after Redis outages and continued rejection of a deleted link despite a restored cache entry. Hosted CI and manual Phase 7 checks are pending.
 
 ## V2 Phase 6 verification
 
@@ -477,7 +536,8 @@ API errors omit database diagnostics, stack traces, submitted destinations, and 
 - **V2 Phase 4** adds immutable custom aliases in the shared short-code namespace.
 - **V2 Phase 5** adds optional expiration and owner-only soft deletion. A future retention policy must account for retained destinations and link rows while keeping old codes reserved. Future analytics should distinguish successful redirects from 410 responses.
 - **V2 Phase 6** adds optional lifecycle-aware Redis caching for public redirects.
+- **V2 Phase 7** adds optional Redis quotas for authentication attempts, link management and public redirects.
 - **V3, planned** — evaluate operational monitoring and abuse controls before wider use.
 
-The explicit HTTP 409 response reveals account existence. The application has no email verification, MFA, registration or login rate limiting, refresh tokens, or immediate per-token revocation. Use HTTPS outside local development. Reusing the same signing key across restarts preserves unexpired tokens. Replacing the key invalidates tokens issued under the old key, so a deployed service needs an explicit rotation and reauthentication strategy. This is a local portfolio backend. CI runs the build and tests only.
+The explicit HTTP 409 response reveals account existence. The application has no email verification, MFA, refresh tokens, or immediate per-token revocation. Use HTTPS outside local development. Reusing the same signing key across restarts preserves unexpired tokens. Replacing the key invalidates tokens issued under the old key, so a deployed service needs an explicit rotation and reauthentication strategy. This is a local portfolio backend. CI runs the build and tests only.
 
