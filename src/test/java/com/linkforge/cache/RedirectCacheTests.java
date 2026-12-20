@@ -18,7 +18,7 @@ import static org.mockito.Mockito.*;
 class RedirectCacheTests {
 
     private static final String CODE = "Cache-Alias";
-    private static final List<String> KEYS = List.of("linkforge:redirect:v1:" + CODE);
+    private static final List<String> KEYS = List.of("linkforge:redirect:v2:" + CODE);
     private static final Instant NOW = Instant.parse("2027-01-01T00:00:00Z");
     private final StringRedisTemplate redis = mock(StringRedisTemplate.class);
 
@@ -97,7 +97,7 @@ class RedirectCacheTests {
     }
 
     private static RedirectCache.Entry entry(Instant expiration) {
-        return new RedirectCache.Entry("https://example.test/path", expiration);
+        return new RedirectCache.Entry(1L, "https://example.test/path", expiration);
     }
 }
 

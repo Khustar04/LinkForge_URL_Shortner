@@ -438,7 +438,7 @@ erDiagram
     }
 ```
 
-Flyway V4 adds both timestamp columns as nullable, preserving the ownership relationship, index, and existing uniqueness rule. A retained row reserves its short code even after expiration or deletion. Reassigning that code could send someone following an old link to a different destination. Future retention planning needs to balance stored destination data and continued code reservation. Future analytics should classify 302 and 410 separately.
+Flyway V4 adds both timestamp columns as nullable, preserving the ownership relationship, index, and existing uniqueness rule. A retained row reserves its short code even after expiration or deletion. Reassigning that code could send someone following an old link to a different destination. Future retention planning needs to balance stored destination data and continued code reservation. Phase 8 counts eligible 302 responses and excludes 410 responses.
 
 
 ## V2 Phase 6 redirect cache
@@ -486,7 +486,7 @@ sequenceDiagram
     S->>S: Return existing redirect or lifecycle outcome
 ```
 
-The exact code is appended to `linkforge:redirect:v1:`. The JSON holds only `originalUrl`, nullable `expiresAt`, and random process `generation`. All responses still use the same URL validation. Redis TTL keeps temporary copies finite. The service floors the earlier of the link expiration and the configured cache deadline to milliseconds and uses an absolute Redis expiration to avoid extending lifetime during a network delay. Missing or nonpositive Redis TTL is a miss. Link expiration is a separate PostgreSQL lifecycle field, checked again on cached reads. Reached expiration forces a database lookup so deletion keeps precedence.
+The exact code is appended to `linkforge:redirect:v2:`. The JSON holds `urlId`, `originalUrl`, nullable `expiresAt`, and random process `generation`. All responses still use the same URL validation. Redis TTL keeps temporary copies finite. The service floors the earlier of the link expiration and the configured cache deadline to milliseconds and uses an absolute Redis expiration to avoid extending lifetime during a network delay. Missing or nonpositive Redis TTL is a miss. Link expiration is a separate PostgreSQL lifecycle field, checked again on cached reads. Reached expiration forces a database lookup so deletion keeps precedence.
 
 ### Deletion
 
@@ -613,5 +613,126 @@ flowchart TD
     Cache --> Entries[Redis redirect entries]
 ```
 
-The limiter copies the existing standalone configuration and shares Lettuce resources and bounded timeouts. Its connection can reset independently of the cache. Rate counters use their own TTL and omit the cache generation. The cache keeps its restart-only recovery, absolute link deadlines, striped locks and post-commit eviction. Both namespaces share Redis capacity. Eviction and data loss can weaken quotas. The existing single-application cache consistency limit still applies. V1–V4 remain the complete database schema.
+The limiter copies the existing standalone configuration and shares Lettuce resources and bounded timeouts. Its connection can reset independently of the cache. Rate counters use their own TTL and omit the cache generation. The cache keeps its restart-only recovery, absolute link deadlines, striped locks and post-commit eviction. Both namespaces share Redis capacity. Eviction and data loss can weaken quotas. The existing single-application cache consistency limit still applies. Phase 7 required no schema changes.
+
+
+## Phase 8 click analytics
+
+### Redirect completion
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant MVC
+    participant UrlService
+    participant ClickRecorder
+    Client->>MVC: Public GET
+    MVC->>UrlService: Resolve eligible code
+    UrlService-->>MVC: ID, destination and UTC instant
+    MVC-->>Client: 302 with Location and no-store
+    MVC->>ClickRecorder: afterCompletion
+    ClickRecorder->>ClickRecorder: Consume resolution once on successful initial GET
+```
+
+Only the redirect controller attaches the resolution to the servlet request. After MVC processes the response, the recorder checks the dispatch type, method, exception and status. It consumes the marker before submission. A 302 is a server decision. LinkForge cannot verify delivery to the client or a visit to another site. Rate-limited requests never reach the controller.
+
+### One event path for both sources
+
+```mermaid
+flowchart TD
+    A[GET within quota] --> B{Usable v2 cache hit?}
+    B -->|Valid TTL, ID, generation and lifetime| C[Validate destination]
+    B -->|Miss or bypass| D[PostgreSQL lookup]
+    D -->|Active| E[Validate and optionally cache with ID]
+    D -->|Missing or inactive| F[404 or 410 without event]
+    C -->|Valid| G[Resolution with URL ID and Clock instant]
+    C -->|Invalid cache| D
+    E --> G
+    G --> H[302 eligible for recording]
+```
+
+Old v1 keys expire independently. In v2 the immutable positive URL ID travels with the destination. Hits avoid a second lookup. The timestamp comes from the application clock on the redirect thread. Existing striped locks, generation validation, bounded TTL and post-commit invalidation still govern caching. Analytics runs outside those locks. It never refreshes cache entries or changes limiter recovery.
+
+### Bounded persistence
+
+```mermaid
+flowchart LR
+    A[Sanitize on request thread] --> B[Immutable ClickEventData]
+    B --> C[Spring Async proxy]
+    C -->|Capacity| D[clickExecutor]
+    C -->|Rejected| E[Dropped counter]
+    D --> F[Worker transaction]
+    F -->|Commit| G[Persisted counter]
+    F -->|Failure| H[Failed counter]
+```
+
+The recorder calls a separate Spring bean through its named Async executor. No self-invocation or request object crosses the thread boundary. The worker uses a TransactionTemplate and a parameterized JDBC insert. JDBC also supports PostgreSQL aggregates without creating managed entities for every event. There is no synchronous insert or caller-runs fallback. With the defaults two core workers accept tasks, the queue can hold 1000 more, then the pool can grow to four workers before rejection. A shared datasource still means writes compete with reads for connections.
+
+Enable `logging.level.com.linkforge.analytics=DEBUG` locally for process totals. Submitted counts accepted tasks, persisted counts commits, dropped covers submission and parsing failures, and failed covers worker failures. Snapshots can race. Loss warnings are sampled. No raw headers or visitor identities are logged by these diagnostics. The executor waits up to five seconds for graceful draining. Daemon threads, database shutdown, queue saturation, transaction errors or abrupt termination can lose events. There is no retry, exactly-once guarantee or durable queue. A future durable broker with event IDs and idempotent writes could address crash loss at additional operational cost.
+
+Only HTTP(S) DNS-style hosts survive parsing. The parser drops user information, IP literals, paths, queries and fragments, rejects credentials and single-label hosts, bounds Referer to 2048 characters and User-Agent to 1024, and uses Unknown on unsupported input. No DNS lookup occurs. Browser, OS and device labels use coarse substring rules. Hosts can contain identifying subdomains and timestamps can correlate with other records. Treat these fields as sensitive, spoofable observations. There is no IP column, fingerprinting, bot detection or unique visitor measure.
+
+### Authorization and aggregation
+
+```mermaid
+flowchart TD
+    A[GET analytics route] --> B{Verified JWT?}
+    B -->|No| C[401]
+    B -->|Yes| D{Shared analytics quota}
+    D -->|Exhausted| E[429]
+    D -->|Allowed or Redis unavailable| F[Check account and visible URL ID by owner and code]
+    F -->|Hidden| G[404]
+    F -->|Owned and undeleted| H[Read-only PostgreSQL aggregates]
+    H --> I[Private no-store response]
+```
+
+The analytics quota is independent of management and redirect budgets. Redis failure opens only the quota gate. The existing account check and exact owner query still run. Expired links are included. An in-flight read authorized before deletion may finish. The summary uses one aggregate query with filtered counts and a maximum timestamp. Calendar ranges include both dates via UTC midnight at the start and exclusive midnight after the end. Today, today minus six days and today minus 29 days start the three windows. Daily grouping explicitly converts to UTC, then Java fills at most the configured number of dates. A closed list selects the SQL dimension. A window sum includes all groups before the top 50 limit. Bytewise label order breaks count ties.
+
+### Schema
+
+```mermaid
+erDiagram
+    USERS o|--o{ URLS : owns
+    URLS ||--o{ CLICK_EVENTS : receives
+    USERS {
+        bigint id PK
+    }
+    URLS {
+        bigint id PK
+        bigint user_id FK
+        varchar short_code UK
+        timestamptz expires_at
+        timestamptz deleted_at
+    }
+    CLICK_EVENTS {
+        bigint id PK
+        bigint url_id FK
+        timestamptz clicked_at
+        varchar referrer_domain
+        varchar browser
+        varchar operating_system
+        varchar device_type
+    }
+```
+
+Flyway V5 creates an empty event table with a non-cascading foreign key. Legacy redirects may record events, but have no personal report owner. Soft deletion retains the row and historical events. The (url_id, clicked_at) index supports one-link time scans. Exact lifetime counts still grow in cost with traffic. No automatic retention policy exists. Plan a retention period, partitioning or daily rollups before large deployments. Deleting raw history would change lifetime counts unless retained aggregates account for it.
+
+### System
+
+```mermaid
+flowchart LR
+    Client --> Security[Spring Security and MVC]
+    Security --> Limits[Selected route quotas]
+    Limits --> Redis
+    Limits --> Management[Accounts and URL management]
+    Limits --> Redirect[Public redirect]
+    Limits --> Reports[Owner analytics]
+    Redirect --> Redis
+    Redirect --> PostgreSQL
+    Management --> PostgreSQL
+    Management -->|Invalidate after deletion| Redis
+    Reports --> PostgreSQL
+    Redirect -->|Successful GET only| Queue[Bounded executor]
+    Queue --> PostgreSQL
+```
 

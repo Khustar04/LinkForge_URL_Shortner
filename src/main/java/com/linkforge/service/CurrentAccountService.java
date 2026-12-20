@@ -19,7 +19,7 @@ public class CurrentAccountService {
         return users.findById(id).orElseThrow(() -> new AuthenticationFailure(Reason.INVALID_TOKEN));
     }
 
-    void requireExisting(long id) {
+    public void requireExisting(long id) {
         if (!users.existsById(id)) {
             throw new AuthenticationFailure(Reason.INVALID_TOKEN);
         }

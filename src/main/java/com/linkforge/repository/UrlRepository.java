@@ -33,5 +33,8 @@ public interface UrlRepository extends JpaRepository<Url, Long> {
     int markDeleted(@Param("shortCode") String shortCode, @Param("ownerId") long ownerId,
             @Param("deletedAt") Instant deletedAt);
 
+    @Query("SELECT u.id FROM Url u WHERE u.shortCode = :code AND u.owner.id = :owner AND u.deletedAt IS NULL")
+    Optional<Long> visibleId(@Param("code") String code, @Param("owner") long owner);
+
     boolean existsByShortCode(String shortCode);
 }

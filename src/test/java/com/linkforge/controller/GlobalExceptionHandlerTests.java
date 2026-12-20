@@ -71,7 +71,7 @@ class GlobalExceptionHandlerTests {
 
     @Test
     void missingRecord() throws Exception {
-        when(service.resolveOriginalUrl("missing")).thenThrow(new UrlNotFoundException());
+        when(service.resolveRedirect("missing")).thenThrow(new UrlNotFoundException());
         problem(get("/missing"), "/missing", 404, "URL_NOT_FOUND");
     }
 
@@ -102,21 +102,21 @@ class GlobalExceptionHandlerTests {
 
     @Test
     void wrappedConnectionFailure() throws Exception {
-        when(service.resolveOriginalUrl("failure")).thenThrow(new CannotCreateTransactionException(INTERNAL,
+        when(service.resolveRedirect("failure")).thenThrow(new CannotCreateTransactionException(INTERNAL,
                 new SQLException(INTERNAL, "08006")));
         problem(get("/failure"), "/failure", 503, "DATABASE_UNAVAILABLE");
     }
 
     @Test
     void otherDatabaseFailuresAreInternal() throws Exception {
-        when(service.resolveOriginalUrl("failure")).thenThrow(new DataIntegrityViolationException(INTERNAL,
+        when(service.resolveRedirect("failure")).thenThrow(new DataIntegrityViolationException(INTERNAL,
                 new SQLException(INTERNAL, "23505")));
         problem(get("/failure"), "/failure", 500, "INTERNAL_ERROR");
     }
 
     @Test
     void unexpectedIllegalArgumentDoesNotBecomeClientError() throws Exception {
-        when(service.resolveOriginalUrl("failure")).thenThrow(new IllegalArgumentException(INTERNAL));
+        when(service.resolveRedirect("failure")).thenThrow(new IllegalArgumentException(INTERNAL));
         problem(get("/failure"), "/failure", 500, "INTERNAL_ERROR");
     }
 

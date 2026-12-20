@@ -12,14 +12,14 @@ class RateLimitTests {
     @ValueSource(ints = {0, -1, 86401})
     void rejectsInvalidWindows(int seconds) {
         assertThatIllegalArgumentException().isThrownBy(() ->
-                new RateLimitProperties(true, seconds, 1, 2, 3, 4, 5, 6, 7));
+                new RateLimitProperties(true, seconds, 1, 2, 3, 4, 5, 6, 7, 30));
     }
 
     @ParameterizedTest
     @ValueSource(ints = {0, -1, 1000001})
     void rejectsInvalidLimits(int quota) {
         assertThatIllegalArgumentException().isThrownBy(() ->
-                new RateLimitProperties(false, 60, 1, 2, 3, quota, 5, 6, 7));
+                new RateLimitProperties(false, 60, 1, 2, 3, quota, 5, 6, 7, 30));
     }
 
     @Test

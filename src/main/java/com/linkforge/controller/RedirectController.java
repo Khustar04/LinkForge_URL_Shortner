@@ -1,6 +1,7 @@
 package com.linkforge.controller;
 
 import com.linkforge.service.UrlService;
+import jakarta.servlet.http.HttpServletRequest;
 import com.linkforge.util.AliasPolicy;
 import org.springframework.http.CacheControl;
 import org.springframework.http.HttpStatus;
@@ -19,9 +20,11 @@ public class RedirectController {
     }
 
     @GetMapping("/" + AliasPolicy.PATH_VARIABLE)
-    public ResponseEntity<Void> redirect(@PathVariable String shortCode) {
+    public ResponseEntity<Void> redirect(@PathVariable String shortCode, HttpServletRequest request) {
+        var result = urlService.resolveRedirect(shortCode);
+        request.setAttribute(UrlService.ResolvedRedirect.class.getName(), result);
         return ResponseEntity.status(HttpStatus.FOUND)
-                .location(urlService.resolveOriginalUrl(shortCode))
+                .location(result.destination())
                 .cacheControl(CacheControl.noStore())
                 .build();
     }

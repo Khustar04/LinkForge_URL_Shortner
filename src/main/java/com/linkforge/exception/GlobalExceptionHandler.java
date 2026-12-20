@@ -37,6 +37,11 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         return problem(status, error.getReason().name(), error.getMessage(), HttpHeaders.EMPTY, request);
     }
 
+    @ExceptionHandler(InvalidAnalyticsRange.class)
+    ResponseEntity<Object> invalidRange(InvalidAnalyticsRange error, HttpServletRequest request) {
+        return problem(400, "INVALID_DATE_RANGE", "Provide a supported UTC calendar date range.", HttpHeaders.EMPTY, request);
+    }
+
     @ExceptionHandler(InvalidPaginationException.class)
     ResponseEntity<Object> paginationFailure(InvalidPaginationException error, HttpServletRequest request) {
         return problem(400, "INVALID_PAGINATION", error.getMessage(), HttpHeaders.EMPTY, request);

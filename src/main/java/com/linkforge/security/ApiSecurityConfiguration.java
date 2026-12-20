@@ -7,6 +7,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.function.Supplier;
 
+import com.linkforge.controller.AnalyticsController;
 import com.linkforge.controller.RedirectController;
 import com.linkforge.controller.UrlController;
 import jakarta.servlet.DispatcherType;
@@ -71,7 +72,7 @@ public class ApiSecurityConfiguration {
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/health").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/auth/me", UrlController.URLS_PATH,
-                                UrlController.OWNED_URL_PATH).authenticated()
+                                UrlController.OWNED_URL_PATH, AnalyticsController.ROOT, AnalyticsController.GROUP).authenticated()
                         .requestMatchers(HttpMethod.POST, UrlController.URLS_PATH).authenticated()
                         .requestMatchers(HttpMethod.DELETE, UrlController.OWNED_URL_PATH).authenticated()
                         .anyRequest().access(new MvcCompatibility(mappings)))

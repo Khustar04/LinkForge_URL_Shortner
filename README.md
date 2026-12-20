@@ -1,6 +1,6 @@
 # LinkForge
 
-**V2 Phase 7 — Redis request limits**
+**V2 Phase 8 — Click analytics**
 
 LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQL and gives each one a short link. Following a short link returns a temporary redirect to the original destination.
 
@@ -8,6 +8,7 @@ LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQ
 
 - Create short links with a random seven-character Base62 code or a case-sensitive custom alias.
 - Set optional expiration, view derived status, and soft-delete links you own.
+- Optionally record successful GET redirects and query six owner-only analytics reports.
 - Persist links in PostgreSQL and resolve them with HTTP `302 Found` and `Cache-Control: no-store`.
 - Validate destinations and return RFC 9457 ProblemDetail responses with stable error codes.
 - Generate short URLs from a configured base URL and expose a simple health endpoint.
@@ -349,6 +350,55 @@ If the wrapper cannot use the cache or download Maven, select JDK 21 and invoke 
 
 [GitHub Actions](.github/workflows/ci.yml) uses Java 21 and a PostgreSQL 18.7 service with throwaway job credentials. Those credentials exist only to initialize and use the service container for one job. Application credentials remain private and are never needed by CI.
 
+## V2 Phase 8 click analytics
+
+A click means LinkForge resolved a public GET to 302. Repeats, bots and link previews can count. A click says nothing about a human visitor or a completed page load. Both Redis hits and PostgreSQL lookups qualify. HEAD, private reads, creation, rejected requests and lifecycle errors do not count.
+
+V5 adds an empty click_events table. Recording defaults off. Reads remain available for earlier events. Set these variables in the application environment or IntelliJ run configuration, then restart.
+
+| Variable | Default | Bounds |
+|---|---:|---|
+| ANALYTICS_ENABLED | false | true or false |
+| ANALYTICS_ASYNC_CORE_POOL_SIZE | 2 | 1–16 |
+| ANALYTICS_ASYNC_MAX_POOL_SIZE | 4 | core–16 |
+| ANALYTICS_ASYNC_QUEUE_CAPACITY | 1000 | 1–10000 |
+| ANALYTICS_MAX_RANGE_DAYS | 90 | 1–366 |
+| RATE_LIMIT_ANALYTICS_MAX_REQUESTS | 30 | 1–1000000 |
+
+Use a Bearer token on all six GET routes under `/api/v1/urls/{shortCode}/analytics`. Active and expired links are visible only to their owner. Missing or invalid authentication gives 401. Unknown, foreign, deleted and ownerless links give 404. Database connection failures give 503 DATABASE_UNAVAILABLE. With RATE_LIMIT_ENABLED all reports share one per-account quota per window. A 429 includes Retry-After. Redis outages allow reads through to normal authorization and PostgreSQL.
+
+| Suffix | Result |
+|---|---|
+| none | Lifetime total and latest time, plus UTC calendar counts ending today |
+| /daily | Ascending dates including days with zero clicks |
+| /referrers, /devices, /browsers, /os | Top 50 labels ordered by descending clicks then ascending label, with the omitted sum in otherClicks |
+
+Example summary for a link with two recorded clicks
+
+```json
+{"shortCode":"Event-1","totalClicks":2,"todayClicks":1,"last7DaysClicks":2,"last30DaysClicks":2,"lastClickedAt":"2026-12-19T10:00:00Z"}
+```
+
+With no clicks every count is zero and lastClickedAt is null. Only daily and breakdown routes filter dates. Use inclusive YYYY-MM-DD parameters, for example `/daily?from=2026-12-18&to=2026-12-19`. The end defaults to today. An omitted start covers seven days ending on that end, capped by the configured maximum. Invalid, reversed, future and excessive ranges give 400 INVALID_DATE_RANGE.
+
+```json
+[{"date":"2026-12-18","clicks":1},{"date":"2026-12-19","clicks":1}]
+```
+
+Example devices response
+
+```json
+{"totalClicks":2,"items":[{"label":"Desktop","clicks":1},{"label":"Unknown","clicks":1}],"otherClicks":0}
+```
+
+Writes are asynchronous and best effort. Poll for visibility. A full queue drops work, and failures or crashes can lose events. Domains and broad device labels are approximate, unverified and potentially sensitive. No visitor identity is derived. The cache now uses v2 keys with a URL ID so a hit needs no database lookup for the destination. See [architecture](docs/architecture.md) for the pipeline and [the manual guide](docs/phase8-verification.md) for setup, tests and limitations.
+
+Run the additional integration suite with the same isolated TEST_DB_* and TEST_REDIS_PORT as the other Redis suites.
+
+```powershell
+.\mvnw.cmd -B "-Dtest=AnalyticsIT,AnalyticsFallbackIT,ClickWorkerIT" test
+```
+
 ## V2 Phase 7 request limits
 
 Authentication identifies the caller. Rate limiting bounds how often the caller can reach expensive operations, including BCrypt and link creation. Enable it explicitly with `RATE_LIMIT_ENABLED=true` (default false). `RATE_LIMIT_WINDOW_SECONDS` defaults to 60 and accepts 1–86400. Each maximum accepts 1–1000000. All four combinations of the cache and limiter switches are supported.
@@ -453,9 +503,9 @@ $env:TEST_REDIS_PORT = '6379'
 In Postman, disable automatic redirect following. Create a permanent custom alias, request its public URL twice, and expect the same empty 302 with exact `Location`. Enable DEBUG for `com.linkforge.cache` and `com.linkforge.service.UrlService` to compare cache events with PostgreSQL lookups. The integration suite also verifies the repository lookup count directly. Inspect your own keys in local Redis only.
 
 ```powershell
-docker exec linkforge-redis redis-cli --scan --pattern 'linkforge:redirect:v1:*'
-docker exec linkforge-redis redis-cli PTTL 'linkforge:redirect:v1:your-test-alias'
-docker exec linkforge-redis redis-cli DEL 'linkforge:redirect:v1:your-test-alias'
+docker exec linkforge-redis redis-cli --scan --pattern 'linkforge:redirect:v2:*'
+docker exec linkforge-redis redis-cli PTTL 'linkforge:redirect:v2:your-test-alias'
+docker exec linkforge-redis redis-cli DEL 'linkforge:redirect:v2:your-test-alias'
 ```
 
 Repeat with a short-lived link and compare its lower PTTL. Warm a permanent link, attempt deletion as a different owner, then delete as its owner and verify public 410. Stop your isolated Redis instance, delete a warmed fixture, restore Redis, and check the 410 again before and after restarting LinkForge. Use only disposable links for these experiments.
@@ -463,6 +513,12 @@ Repeat with a short-lived link and compare its lower PTTL. Warm a permanent link
 To measure performance, use the same dataset, JVM, database, request sequence, and concurrency for enabled and disabled runs. Warm the JVM separately from cache priming. Record database lookup counts, errors, and median and tail latency for matched request counts. PostgreSQL lookup reduction alone does not establish a latency improvement.
 
 
+
+## V2 Phase 8 local verification
+
+On Java 21.0.11, Maven 3.9.15, PostgreSQL 18.7 and Redis 8.12.2, the standard suite passed 288 tests. The four RedisRedirectIT, five RateLimitIT and nine analytics integration cases also passed. This gives 306 distinct passing tests with zero failures, errors or skips. Hosted CI and independent manual verification remain pending.
+
+The packaged upgrade preserved a V4 link and began with zero events. Six successful GET requests including four concurrent requests produced six rows with one redirect lookup. A simulated insert failure left the redirect intact and incremented the worker failure counter. These are correctness observations. No latency benchmark was run.
 
 ## V2 Phase 7 verification
 
@@ -534,9 +590,10 @@ API errors omit database diagnostics, stack traces, submitted destinations, and 
 - **V2 Phase 2** implements email/password login, HS256 access tokens, and the protected current-user API.
 - **V2 Phase 3** requires authentication for URL creation and adds owner-only detail and paginated listing. Legacy links keep their public redirects.
 - **V2 Phase 4** adds immutable custom aliases in the shared short-code namespace.
-- **V2 Phase 5** adds optional expiration and owner-only soft deletion. A future retention policy must account for retained destinations and link rows while keeping old codes reserved. Future analytics should distinguish successful redirects from 410 responses.
+- **V2 Phase 5** adds optional expiration and owner-only soft deletion. A future retention policy must account for retained destinations and link rows while keeping old codes reserved.
 - **V2 Phase 6** adds optional lifecycle-aware Redis caching for public redirects.
 - **V2 Phase 7** adds optional Redis quotas for authentication attempts, link management and public redirects.
+- **V2 Phase 8** adds optional asynchronous click recording and six owner-only reports. Independent manual verification is pending.
 - **V3, planned** — evaluate operational monitoring and abuse controls before wider use.
 
 The explicit HTTP 409 response reveals account existence. The application has no email verification, MFA, refresh tokens, or immediate per-token revocation. Use HTTPS outside local development. Reusing the same signing key across restarts preserves unexpired tokens. Replacing the key invalidates tokens issued under the old key, so a deployed service needs an explicit rotation and reauthentication strategy. This is a local portfolio backend. CI runs the build and tests only.

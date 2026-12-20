@@ -24,7 +24,7 @@ import tools.jackson.databind.json.JsonMapper;
 public class RedirectCache {
 
     private static final Logger LOG = LoggerFactory.getLogger(RedirectCache.class);
-    private static final String PREFIX = "linkforge:redirect:v1:";
+    private static final String PREFIX = "linkforge:redirect:v2:";
     private static final JsonMapper JSON = JsonMapper.builder().build();
     private static final RedisScript<String> READ = RedisScript.of("""
             if redis.call('PTTL', KEYS[1]) > 0 then
@@ -93,7 +93,9 @@ public class RedirectCache {
         }
         try {
             var payload = raw.length() <= 16384 ? JSON.readTree(raw) : null;
-            if (payload == null || !payload.isObject() || payload.size() != 3
+            if (payload == null || !payload.isObject() || payload.size() != 4
+                    || !payload.path("urlId").isIntegralNumber() || !payload.path("urlId").canConvertToLong()
+                    || payload.path("urlId").asLong() <= 0
                     || !payload.path("generation").isString() || !payload.path("originalUrl").isString()
                     || !(payload.path("expiresAt").isNull() || payload.path("expiresAt").isString())) {
                 LOG.debug("Redirect cache malformed entry");
@@ -109,7 +111,7 @@ public class RedirectCache {
                 LOG.debug("Redirect cache miss at link expiration");
                 return null;
             }
-            return new Entry(payload.path("originalUrl").asString(), expiresAt);
+            return new Entry(payload.path("urlId").asLong(), payload.path("originalUrl").asString(), expiresAt);
         } catch (JacksonException | DateTimeParseException e) {
             LOG.debug("Redirect cache malformed entry");
             return null;
@@ -120,7 +122,7 @@ public class RedirectCache {
         if (!usable()) {
             return;
         }
-        var payload = JSON.createObjectNode().put("generation", generation).put("originalUrl", entry.originalUrl());
+        var payload = JSON.createObjectNode().put("urlId", entry.urlId()).put("generation", generation).put("originalUrl", entry.originalUrl());
         if (entry.expiresAt() == null) {
             payload.putNull("expiresAt");
         } else {
@@ -171,7 +173,7 @@ public class RedirectCache {
         return PREFIX + code;
     }
 
-    public record Entry(String originalUrl, Instant expiresAt) {
+    public record Entry(long urlId, String originalUrl, Instant expiresAt) {
         public boolean activeAt(Instant now) {
             return expiresAt == null || expiresAt.isAfter(now);
         }

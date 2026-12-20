@@ -237,7 +237,13 @@ public class UrlService {
         throw new InvalidPaginationException();
     }
 
+    public record ResolvedRedirect(Long urlId, URI destination, Instant resolvedAt) {}
+
     public URI resolveOriginalUrl(String shortCode) {
+        return resolveRedirect(shortCode).destination();
+    }
+
+    public ResolvedRedirect resolveRedirect(String shortCode) {
         requireLookupFormat(shortCode);
         if (!redirectCache.usable() || TransactionSynchronizationManager.isActualTransactionActive()) {
             LOG.debug("Redirect cache bypass");
@@ -252,7 +258,7 @@ public class UrlService {
                     URI destination = validateOriginalUrl(cached.originalUrl());
                     if (redirectCache.usable() && cached.activeAt(clock.instant())) {
                         LOG.debug("Redirect cache hit");
-                        return destination;
+                        return new ResolvedRedirect(cached.urlId(), destination, clock.instant());
                     }
                 } catch (IllegalArgumentException e) {
                     LOG.debug("Redirect cache invalid destination");
@@ -264,7 +270,7 @@ public class UrlService {
         }
     }
 
-    private URI resolveFromDatabase(String shortCode, boolean populateCache) {
+    private ResolvedRedirect resolveFromDatabase(String shortCode, boolean populateCache) {
         LOG.debug("Redirect PostgreSQL lookup");
         Url url = repository.findByShortCode(shortCode).orElseThrow(UrlNotFoundException::new);
         LinkStatus status = url.statusAt(clock.instant());
@@ -276,9 +282,9 @@ public class UrlService {
         }
         URI destination = validateOriginalUrl(url.getOriginalUrl());
         if (populateCache) {
-            redirectCache.store(shortCode, new RedirectCache.Entry(url.getOriginalUrl(), url.getExpiresAt()));
+            redirectCache.store(shortCode, new RedirectCache.Entry(url.getId(), url.getOriginalUrl(), url.getExpiresAt()));
         }
-        return destination;
+        return new ResolvedRedirect(url.getId(), destination, clock.instant());
     }
 
     private static void requireLookupFormat(String code) {

@@ -95,7 +95,7 @@ class RedisRedirectIT {
         redirect(alias);
         verify(repository, times(1)).findByShortCode(alias);
         redirect(differentCase);
-        assertThat(redis.opsForValue().get(key(alias))).contains("originalUrl", "expiresAt", "generation")
+        assertThat(redis.opsForValue().get(key(alias))).contains("urlId", "originalUrl", "expiresAt", "generation")
                 .doesNotContain("owner", "password", "email");
         assertThat(redis.getExpire(key(alias), TimeUnit.MILLISECONDS)).isBetween(1L, 30_000L);
         assertThat(redis.hasKey(key(differentCase))).isTrue();
@@ -212,7 +212,7 @@ class RedisRedirectIT {
     }
 
     private static String key(String code) {
-        return "linkforge:redirect:v1:" + code;
+        return "linkforge:redirect:v2:" + code;
     }
 }
 
