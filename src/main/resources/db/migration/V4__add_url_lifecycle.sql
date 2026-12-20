@@ -1,0 +1,3 @@
+ALTER TABLE urls
+    ADD COLUMN expires_at TIMESTAMPTZ,
+    ADD COLUMN deleted_at TIMESTAMPTZ;

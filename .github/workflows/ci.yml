@@ -23,6 +23,15 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+      redis:
+        image: redis@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030 # Redis 8.12.2
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -32,9 +41,22 @@ jobs:
           distribution: temurin
           java-version: '21'
           cache: maven
+      - name: Generate an ephemeral JWT test key
+        run: printf 'TEST_JWT_SECRET_BASE64=%s\n' "$(openssl rand -base64 32)" >> "$GITHUB_ENV"
       - name: Verify with PostgreSQL
         env:
           TEST_DB_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports[5432] }}/linkforge_test_db
           TEST_DB_USERNAME: linkforge_ci
           TEST_DB_PASSWORD: linkforge-ci-disposable
         run: sh ./mvnw -B clean verify
+
+      - name: Verify Redis redirects with isolated PostgreSQL and Redis
+        env:
+          TEST_DB_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports[5432] }}/linkforge_test_db
+          TEST_DB_USERNAME: linkforge_ci
+          TEST_DB_PASSWORD: linkforge-ci-disposable
+          TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: |
+          sh ./mvnw -B -Dtest=RedisRedirectIT test
+          sh ./mvnw -B -Dtest=RateLimitIT test
+          sh ./mvnw -B -Dtest=AnalyticsIT,AnalyticsFallbackIT,ClickWorkerIT test

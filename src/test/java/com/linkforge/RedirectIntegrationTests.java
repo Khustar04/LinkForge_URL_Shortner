@@ -6,6 +6,9 @@ import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.UUID;
 
+import com.linkforge.dto.RegisterRequest;
+import com.linkforge.security.AccessTokenService;
+import com.linkforge.service.AuthService;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -23,6 +26,7 @@ class RedirectIntegrationTests {
 
     private final HttpClient client = HttpClient.newBuilder().followRedirects(HttpClient.Redirect.NEVER).build();
     private final String destination = "https://example.com/" + UUID.randomUUID() + "/a%2Fb?q=a%2Bb&lang=en#part";
+    private final String email = "redirect-" + UUID.randomUUID() + "@example.test";
 
     @LocalServerPort
     private int port;
@@ -32,6 +36,12 @@ class RedirectIntegrationTests {
 
     @Autowired
     private ObjectMapper mapper;
+
+    @Autowired
+    private AuthService auth;
+
+    @Autowired
+    private AccessTokenService tokens;
 
     @DynamicPropertySource
     static void configureDatabase(DynamicPropertyRegistry properties) {
@@ -44,6 +54,7 @@ class RedirectIntegrationTests {
             client.close();
         } finally {
             jdbc.update("DELETE FROM urls WHERE original_url IN (?, ?)", destination, destination + "2");
+            jdbc.update("DELETE FROM users WHERE email = ?", email);
         }
     }
 
@@ -51,6 +62,7 @@ class RedirectIntegrationTests {
     void createdLinkRedirectsRepeatedlyWithoutChangingStoredRows() throws Exception {
         assertThat(get("/api/v1/health").statusCode()).isEqualTo(200);
         var post = HttpRequest.newBuilder(uri("/api/v1/urls")).header("Content-Type", "application/json")
+                .header("Authorization", ownerAuthorization())
                 .POST(HttpRequest.BodyPublishers.ofString(mapper.writeValueAsString(java.util.Map.of("originalUrl", destination))))
                 .build();
         var created = client.send(post, HttpResponse.BodyHandlers.ofString());
@@ -78,6 +90,7 @@ class RedirectIntegrationTests {
         long before = jdbc.queryForObject("SELECT count(*) FROM urls", Long.class);
         var invalid = HttpRequest.newBuilder(uri("/api/v1/urls?token=private-marker"))
                 .header("Content-Type", "application/json")
+                .header("Authorization", ownerAuthorization())
                 .POST(HttpRequest.BodyPublishers.ofString("{\"originalUrl\":\"file:///private-marker\"}")).build();
         var response = client.send(invalid, HttpResponse.BodyHandlers.ofString());
         assertProblem(response, 400, "INVALID_URL", "/api/v1/urls");
@@ -122,5 +135,10 @@ class RedirectIntegrationTests {
 
     private URI uri(String path) {
         return URI.create("http://localhost:" + port + path);
+    }
+
+    private String ownerAuthorization() {
+        long id = auth.register(new RegisterRequest("Redirect Fixture", email, "fixture-passphrase-only")).id();
+        return "Bearer " + tokens.issue(id).accessToken();
     }
 }

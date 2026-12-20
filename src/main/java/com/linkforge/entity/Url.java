@@ -2,12 +2,17 @@ package com.linkforge.entity;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.Objects;
 
+import com.fasterxml.jackson.annotation.JsonIgnore;
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
+import jakarta.persistence.FetchType;
 import jakarta.persistence.GeneratedValue;
 import jakarta.persistence.GenerationType;
 import jakarta.persistence.Id;
+import jakarta.persistence.JoinColumn;
+import jakarta.persistence.ManyToOne;
 import jakarta.persistence.PrePersist;
 import jakarta.persistence.Table;
 
@@ -28,6 +33,17 @@ public class Url {
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
+    @Column(name = "expires_at", updatable = false)
+    private Instant expiresAt;
+
+    @Column(name = "deleted_at")
+    private Instant deletedAt;
+
+    @JsonIgnore
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "user_id")
+    private User owner;
+
     protected Url() {
     }
 
@@ -36,9 +52,22 @@ public class Url {
         this.shortCode = shortCode;
     }
 
+    public Url(String originalUrl, String shortCode, User owner) {
+        this(originalUrl, shortCode);
+        this.owner = Objects.requireNonNull(owner);
+    }
+
+    public Url(String originalUrl, String shortCode, User owner, Instant createdAt, Instant expiresAt) {
+        this(originalUrl, shortCode, owner);
+        this.createdAt = Objects.requireNonNull(createdAt);
+        this.expiresAt = expiresAt;
+    }
+
     @PrePersist
     private void setCreationTimestamp() {
-        createdAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        if (createdAt == null) {
+            createdAt = Instant.now().truncatedTo(ChronoUnit.MICROS);
+        }
     }
 
     public Long getId() {
@@ -55,5 +84,13 @@ public class Url {
 
     public Instant getCreatedAt() {
         return createdAt;
+    }
+
+    public Instant getExpiresAt() {
+        return expiresAt;
+    }
+
+    public LinkStatus statusAt(Instant now) {
+        return LinkStatus.at(expiresAt, deletedAt, now);
     }
 }

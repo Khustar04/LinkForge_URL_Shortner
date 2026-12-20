@@ -18,6 +18,7 @@ import static org.mockito.Mockito.when;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
 
+@WithApiSecurity
 @WebMvcTest(RedirectController.class)
 class RedirectControllerTests {
 
@@ -30,7 +31,7 @@ class RedirectControllerTests {
     @Test
     void redirectsWithTheExactLocationAndEmptyBody() throws Exception {
         String destination = "https://example.com/a%2Fb?q=a%2Bb&lang=en#part";
-        when(service.resolveOriginalUrl("aB12345")).thenReturn(URI.create(destination));
+        when(service.resolveRedirect("aB12345")).thenReturn(new UrlService.ResolvedRedirect(1L, URI.create(destination), java.time.Instant.EPOCH));
         mvc.perform(get("/aB12345"))
                 .andExpect(status().isFound())
                 .andExpect(header().string(HttpHeaders.LOCATION, destination))
@@ -40,13 +41,13 @@ class RedirectControllerTests {
 
     @Test
     void missingCodeReturnsNotFound() throws Exception {
-        when(service.resolveOriginalUrl("missing")).thenThrow(new UrlNotFoundException());
+        when(service.resolveRedirect("missing")).thenThrow(new UrlNotFoundException());
         mvc.perform(get("/missing")).andExpect(status().isNotFound())
                 .andExpect(header().doesNotExist(HttpHeaders.LOCATION));
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"/small", "/toolong1", "/abc-123", "/abc_123"})
+    @ValueSource(strings = {"/ab", "/abcdefghijklmnopq", "/abc.123", "/abc+123"})
     void malformedPathsDoNotReachService(String path) throws Exception {
         mvc.perform(get(path)).andExpect(status().isNotFound());
         verifyNoInteractions(service);
