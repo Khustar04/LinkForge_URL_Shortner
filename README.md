@@ -1,600 +1,555 @@
 # LinkForge
 
-**V2 Phase 8 — Click analytics**
+**A Java backend for sharing short links, controlling their lifetime and measuring redirects without identifying individual visitors.**
 
-LinkForge is a Java backend that stores HTTP and HTTPS destinations in PostgreSQL and gives each one a short link. Following a short link returns a temporary redirect to the original destination.
+![Java](https://img.shields.io/badge/Java-21%20%7C%2025-355C7D)
+![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.1.3-437C31)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791)
+![Redis](https://img.shields.io/badge/Redis-8-B52820)
+![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-405B73)
 
-## Features and stack
+**V2 · Phase 9** | Local regression and executable JAR smoke tests passed on `develop/v2`. Hosted GitHub Actions verification is pending.
 
-- Create short links with a random seven-character Base62 code or a case-sensitive custom alias.
-- Set optional expiration, view derived status, and soft-delete links you own.
-- Optionally record successful GET redirects and query six owner-only analytics reports.
-- Persist links in PostgreSQL and resolve them with HTTP `302 Found` and `Cache-Control: no-store`.
-- Validate destinations and return RFC 9457 ProblemDetail responses with stable error codes.
-- Generate short URLs from a configured base URL and expose a simple health endpoint.
-- Register users with unique normalized emails and salted BCrypt password hashes.
-- Sign in with email and password and use a signed access token to retrieve the current account.
-- Create owned links and browse or retrieve their metadata through an authenticated, owner-scoped API.
+A short link may outlive the campaign that created it. LinkForge keeps its code reserved after expiration or deletion so an old message can never be redirected to a new owner's destination through alias reuse. PostgreSQL enforces that rule across generated codes and custom aliases. Redis can serve repeat redirects, while the owner retains control over private data and deletion.
 
-Built with Java 21, Spring Boot 4.1.3, Spring MVC, Spring Data JPA, Hibernate, Flyway, and PostgreSQL 18.7. Spring Boot manages Spring Security 7.1.3, including BCrypt password hashing and the Nimbus-backed JWT resource server. The Maven Wrapper 3.3.4 uses Maven 3.9.15. Tests use JUnit, Mockito, MockMvc, and PostgreSQL through a dedicated database or Testcontainers.
+## Engineering Highlights
 
-## Architecture and storage
+- **15 REST operations** documented in OpenAPI 3.1 and available through opt-in Swagger UI.
+- **320 distinct Java tests** and **21 PowerShell configuration checks** passed [locally](#testing-and-quality).
+- **Security** combines BCrypt password hashing, stateless JWT authentication and owner-scoped database queries.
+- **Redis** caches active redirects until the earlier of cache expiry and link expiry. An atomic Lua script enforces separate IP and account quotas.
+- **Asynchronous analytics** records successful redirects through a bounded queue and powers six owner-only reports.
 
-Controllers map HTTP requests and responses. `UrlService` validates destinations, coordinates inserts and resolves codes. `UrlRepository` uses Spring Data JPA to access PostgreSQL. The centralized exception handler maps domain, framework, and database errors to ProblemDetail. See the [architecture diagrams](docs/architecture.md).
+**Table of contents** · [Overview](#overview) · [Getting started](#getting-started) · [API](#api-reference) · [Stack](#technology-decisions) · [Architecture](#system-architecture) · [Flows](#request-flows) · [Database](#database-architecture) · [Security](#security-architecture) · [Reliability](#performance-and-reliability) · [Testing](#testing-and-quality) · [Scaling](#scalability-roadmap) · [Evolution](#project-evolution) · [Engineering](#engineering-concepts) · [Author](#author)
 
-The `urls` table stores a generated `BIGINT` primary key, a required `TEXT` destination, a required unique `VARCHAR(16)` short code with PostgreSQL's `C` collation, and a required `TIMESTAMPTZ` creation time. Random codes and custom aliases share the same `short_code` column and global unique constraint. The existing schema supports both, so Phase 4 requires no migration. Flyway applies the existing migrations and Hibernate validates the schema at startup.
+## Overview
 
-For each random candidate, `SecureRandom.nextInt(62)` selects one of 62 digits or letters for each of seven positions. Each `saveAndFlush` runs in a fresh `REQUIRES_NEW` transaction. If PostgreSQL rejects a random code with SQLSTATE `23505` on `urls_short_code_key`, the attempt rolls back and the service tries again. There are at most five insertion attempts, with at most five draws per attempt to skip reserved codes without looping indefinitely. A custom alias gets one insertion attempt. A collision returns 409, including when two accounts request the same alias concurrently.
+LinkForge explores two different workloads in one service. A reader needs a public redirect with very little work on the request path. A publisher needs authenticated management, consistent ownership rules and enough feedback to decide which content to distribute next.
 
-A redirect performs a case-sensitive lookup and preserves the destination's path, query, percent escapes, and fragment. The temporary status and `no-store` instruct clients and caches to check LinkForge again on later requests.
+A marketing team can publish a memorable campaign alias that expires after an event. A creator can share a resource across channels and compare daily redirects and referring domains. An individual can manage a private list of links while anyone with a code can follow it.
 
-Flyway V3 adds nullable `urls.user_id`. The `urls_user_id_fkey` foreign key points to `users.id` without cascading deletes. Existing rows retain a null owner and still redirect publicly. New API writes require an existing account. The composite index on `(user_id, created_at DESC, id DESC)` supports owner-scoped listing in the API's fixed order.
+### Problems and implemented features
 
-Flyway V4 adds nullable `expires_at` and `deleted_at` columns with type `TIMESTAMPTZ`. Existing rows start with both values null. The schema keeps its ownership index, foreign key, and case-sensitive uniqueness constraint. Expired and deleted codes remain occupied.
+| Problem | How LinkForge handles it |
+|---|---|
+| Long URLs are difficult to share | Generate seven Base62 characters with SecureRandom or claim a case-sensitive alias. |
+| Knowing a code should not grant management rights | Register with BCrypt, sign in with JWT and query paginated links by verified owner ID. |
+| Two writers might claim the same name | A single database constraint decides the winner. Only random allocation retries. |
+| Old links can outlive their purpose | Check UTC expiration on access. Soft deletion is idempotent and retains the code. |
+| Popular destinations can dominate database reads | Optional Redis cache-aside stores active redirects with finite lifetimes and post-commit invalidation. |
+| Repeated requests can exhaust application resources | Optional shared Redis quotas use one atomic Lua decision per applicable request. |
+| Counting clicks can slow redirects | A bounded worker pool records eligible redirects for six owner-only reports. |
+| Dependencies can fail independently | Explicit outage policies preserve reads where safe and reject sensitive writes when quotas cannot be checked. |
+| Client expectations drift from implementation | Opt-in Swagger UI, OpenAPI schemas, structured errors and CI contract tests describe the same routes. |
 
-## API
+## Getting started
 
-### Health
+Use JDK **21 or 25**, Git and PostgreSQL 18.7. Maven comes from the wrapper. The Windows launcher supports PowerShell 5.1 or 7. Docker is optional for an existing database and useful for disposable test services. Redis is optional when both caching and rate limiting are off.
 
-`GET /api/v1/health` returns `200 OK` and the following body. This endpoint confirms the application is responding.
-
+```powershell
+git clone --branch develop/v2 https://github.com/Khustar04/LinkForge_URL_Shortner.git
+Set-Location LinkForge_URL_Shortner
+java -version
+.\mvnw.cmd -version
 ```
-{"application":"LinkForge","status":"UP","version":"1.0"}
+
+### Prepare PostgreSQL
+
+For a fresh local PostgreSQL installation, use an authorized administrator in `psql` to create a development role and database once. Skip this step if already provisioned. The password prompt keeps the value out of SQL history.
+
+```text
+CREATE ROLE linkforge_app LOGIN;
+\password linkforge_app
+CREATE DATABASE linkforge_db OWNER linkforge_app;
 ```
 
-### Create a short URL
+Flyway applies the migrations at startup. Hibernate validates the result. Use a separate least-privilege service account and migration permissions for deployment.
 
-`POST /api/v1/urls` accepts `Content-Type: application/json` and requires `Authorization: Bearer <access token>`. This is an intentional change from Phase 2, when creation was public. The verified token determines the owner. Client-supplied owner IDs, emails, and usernames have no effect.
+### Configure and run
 
-```json
-{"originalUrl":"https://example.com/a%2Fb?q=a%2Bb&lang=en#part"}
+1. From the folder containing `pom.xml`, run `Copy-Item .env.example .env` **only on a fresh clone**. Keep the private file out of Git.
+2. Set `DB_USERNAME=linkforge_app` or your existing role. The default database URL is `jdbc:postgresql://localhost:5432/linkforge_db`.
+3. Follow [First run on Windows](docs/environment-configuration.md#first-run-on-windows) to fill `DB_PASSWORD` and generate a fresh `JWT_SECRET_BASE64` locally. Both are required. Keep the signing key stable between runs.
+4. Start the application and leave the terminal open.
+
+```powershell
+$env:SERVER_ADDRESS = '127.0.0.1'
+.\scripts\run-local.ps1
 ```
 
-A successful response returns `201 Created`. The short code and timestamp below are examples.
+The launcher gives explicit process variables priority over the file. Omitted optional settings use application defaults. It excludes test settings from the child. Plain Maven and the JAR do not load this file automatically. With credentials already exported, use `sh ./mvnw spring-boot:run` on Unix or `.\mvnw.cmd spring-boot:run` on Windows. See [IntelliJ and environment setup](docs/environment-configuration.md).
+
+### Smoke check
+
+In another terminal run `Invoke-RestMethod http://127.0.0.1:8080/api/v1/health`. Expect HTTP 200 with `application` equal to `LinkForge`, `status` equal to `UP` and the original `version` value `1.0`. This endpoint does not probe PostgreSQL or Redis.
+
+### Optional Redis and click recording
+
+For isolated local development with Docker, use a free loopback port. The image matches the [CI workflow](.github/workflows/ci.yml).
+
+```powershell
+$image = 'redis@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030'
+docker run -d --name linkforge-redis -p 127.0.0.1:6379:6379 $image
+docker exec linkforge-redis redis-cli PING
+```
+
+After `PONG`, set `REDIS_HOST=127.0.0.1` and enable `REDIS_CACHE_ENABLED` or `RATE_LIMIT_ENABLED` independently in the file. Set `ANALYTICS_ENABLED=true` to record clicks even without caching. Restart after changes. All three features default off. Keep unauthenticated Redis confined to isolated development.
+
+## API reference
+
+The V2 project retains its `/api/v1` contract. **15 operations** are documented. Bearer means an access token in the Authorization header. Owner operations also require an existing account and scope link access to it.
+
+| Group | Method | Path | Access | Result |
+|---|---|---|---|---|
+| Health | GET | `/api/v1/health` | Public | Application status |
+| Authentication | POST | `/api/v1/auth/register` | Public | 201 · Create account |
+| Authentication | POST | `/api/v1/auth/login` | Public | 200 · Issue access token |
+| Authentication | GET | `/api/v1/auth/me` | Bearer | Current profile |
+| Management | POST | `/api/v1/urls` | Bearer | 201 · Create random or custom link |
+| Management | GET | `/api/v1/urls` | Owner | Paginated visible links |
+| Management | GET | `/api/v1/urls/{shortCode}` | Owner | Active or expired metadata |
+| Management | DELETE | `/api/v1/urls/{shortCode}` | Owner | 204 · Soft delete |
+| Redirect | GET | `/{shortCode}` | Public | 302 · Follow an active link |
+| Analytics | GET | `/api/v1/urls/{shortCode}/analytics` | Owner | Summary and last click |
+| Analytics | GET | `/api/v1/urls/{shortCode}/analytics/daily` | Owner | Daily counts including zeros |
+| Analytics | GET | `/api/v1/urls/{shortCode}/analytics/referrers` | Owner | Referring domains |
+| Analytics | GET | `/api/v1/urls/{shortCode}/analytics/browsers` | Owner | Browser families |
+| Analytics | GET | `/api/v1/urls/{shortCode}/analytics/os` | Owner | Operating systems |
+| Analytics | GET | `/api/v1/urls/{shortCode}/analytics/devices` | Owner | Device categories |
+
+### Interactive API documentation
+
+Documentation defaults **off**. For a local session, stop the application and run the following in the project directory.
+
+```powershell
+$env:SERVER_ADDRESS = '127.0.0.1'
+$env:API_DOCS_ENABLED = 'true'
+.\scripts\run-local.ps1
+```
+
+Open [Swagger UI](http://127.0.0.1:8080/swagger-ui/index.html) or fetch [OpenAPI JSON](http://127.0.0.1:8080/v3/api-docs) or [YAML](http://127.0.0.1:8080/v3/api-docs.yaml). Documentation requests have no business quota. **Try it out** executes real requests, including writes. After stopping, remove the override with `Remove-Item Env:API_DOCS_ENABLED` and restart with documentation disabled.
+
+### Register a user
+
+Send JSON to `POST /api/v1/auth/register`. Replace the password placeholder privately. Registration returns the account ID, name, normalized email and creation timestamp.
 
 ```json
 {
-  "originalUrl": "https://example.com/a%2Fb?q=a%2Bb&lang=en#part",
-  "shortCode": "aB7xK9p",
-  "shortUrl": "http://localhost:8080/aB7xK9p",
-  "createdAt": "2026-12-06T08:00:00Z",
-  "expiresAt": null,
+  "name": "Alex Rivera",
+  "email": "alex@example.test",
+  "password": "<your locally chosen passphrase>"
+}
+```
+
+### Sign in and retrieve the current user
+
+Send the same email and password fields to `POST /api/v1/auth/login`. Copy only the returned `accessToken` into Swagger's **Authorize** dialog. Run `GET /api/v1/auth/me` to check the profile. The client adds the Bearer prefix. Authorization persistence is disabled. Do not paste live tokens into third-party viewers.
+
+### Create and follow a link
+
+Send a Bearer-authenticated `POST /api/v1/urls` with `Content-Type: application/json`. Omit `customAlias` for a generated code. Omit `expiresAt` for a permanent link. Explicit null has the same effect for either field.
+
+```json
+{
+  "originalUrl": "https://example.org/events/spring?source=guide",
+  "customAlias": "Spring_26",
+  "expiresAt": "2030-05-01T12:00:00Z"
+}
+```
+
+Example **201 Created** with the default public base URL.
+
+```json
+{
+  "originalUrl": "https://example.org/events/spring?source=guide",
+  "shortCode": "Spring_26",
+  "shortUrl": "http://localhost:8080/Spring_26",
+  "createdAt": "2026-12-20T10:00:00Z",
+  "expiresAt": "2030-05-01T12:00:00Z",
   "status": "ACTIVE"
 }
 ```
 
-The destination must be an absolute HTTP or HTTPS URL of up to 2,048 characters. URL user information and unsafe control characters are rejected. LinkForge stores the destination as submitted.
+`GET /Spring_26` returns an empty 302 with the exact destination in `Location` and `Cache-Control: no-store`. Browsers usually follow it automatically. Use `curl.exe -i http://127.0.0.1:8080/Spring_26` to inspect the first response.
 
-Use a custom alias to make a short link easier to recognize or share.
+- **Lists** use `?page=0&size=20` by default. Page ranges from 0 to 10,000 and size from 1 to 100. The response includes `content`, `page`, `size`, `totalElements` and `totalPages`.
+- **Reports** count UTC calendar days. Summary returns total, today, last 7 days, last 30 days and the last click time. Other reports accept inclusive `from` and `to` dates such as `?from=2026-01-01&to=2026-01-07`. The default is seven days ending today with a configurable 90-day maximum. Future, reversed or malformed ranges return 400. Breakdowns include up to 50 groups plus `otherClicks`.
+- **Errors** use RFC 9457 `application/problem+json` with a path-only `instance` and stable `errorCode`. Examples include 400 `INVALID_ALIAS`, 401 `INVALID_TOKEN`, 404 `URL_NOT_FOUND`, 409 `ALIAS_ALREADY_EXISTS`, 410 `URL_EXPIRED` or `URL_DELETED`, 429 `RATE_LIMIT_EXCEEDED` and 503 `DATABASE_UNAVAILABLE`.
 
-```json
-{"originalUrl":"https://example.com/resume","customAlias":"My-Resume_1"}
+## Technology decisions
+
+| Technology | Purpose | Why it fits |
+|---|---|---|
+| Java 21 target, JDK 21 or 25 runtime | Build and run the backend | Compiling with release 21 keeps one JAR usable on both tested JDKs. |
+| Spring Boot 4.1.3 and Spring MVC | Application wiring and HTTP | Controllers expose DTOs while interceptors handle quotas and completed redirects. |
+| Spring Security 7.1.3, BCrypt and JWT | Account and request authentication | Established password and resource-server components handle verification without login sessions. |
+| Spring Data JPA and Hibernate 7.4.15.Final | Account and link persistence | Repository queries keep ownership in SQL and expose explicit transaction boundaries. |
+| PostgreSQL 18.7 and Flyway 12.4.0 | Durable data and migration history | Constraints arbitrate concurrent writes. JDBC report queries aggregate events in the database. |
+| Redis 8.12.2, Spring Data Redis 4.1.3 and Lettuce 7.5.2.RELEASE | Shared short-lived state | TTLs bound cache lifetime. Lua combines counter checks and updates atomically. |
+| Springdoc 3.2.1, OpenAPI 3.1 and Swagger UI | Machine-readable contract and interactive client | The schema follows controller mappings and can be tested against the operation inventory. |
+| Maven 3.9.15 and Wrapper 3.3.4 | Reproducible builds | The project pins the build tool and uses Boot dependency management. |
+| JUnit, Mockito and MockMvc | Unit and HTTP contract testing | Isolated tests cover failure paths without starting external services. |
+| Testcontainers and Docker | Integration dependencies | Real PostgreSQL semantics and dedicated Redis instances exercise behavior that mocks cannot establish. |
+| PowerShell and GitHub Actions | Local configuration and CI | Child-process settings and separate CI services keep development credentials out of the automated suites. |
+
+See the [Maven build](pom.xml), [configuration template](.env.example) and [engineering notes](docs/architecture.md).
+
+## System architecture
+
+LinkForge is a **modular monolith**. A single Spring Boot process owns HTTP handling, security, link management, reporting and the click worker. PostgreSQL holds authoritative data. Redis is an optional dependency with separate responsibilities for caching and quotas.
+
+```mermaid
+flowchart LR
+    Client[API client or browser] --> Security
+    subgraph App[Spring Boot REST API]
+        Security[Security filters and JWT validation] --> MVC[MVC handler selection]
+        MVC --> Docs[Optional OpenAPI and Swagger UI]
+        MVC --> Limit[Endpoint quota interceptor]
+        Limit --> Accounts[Account services]
+        Limit --> Links[URL management]
+        Limit --> Redirect[Public redirect]
+        Limit --> Reports[Analytics queries]
+        Redirect --> Cache[Redirect cache]
+        Redirect -->|Completed GET 302| Worker[Bounded click executor]
+    end
+    Limit -->|Lua| Redis[(Redis)]
+    Cache --> Redis
+    Links -->|After deletion commit| Cache
+    Accounts --> DB[(PostgreSQL)]
+    Links --> DB
+    Redirect -->|Miss or bypass| DB
+    Worker --> DB
+    Reports --> DB
 ```
 
-On success, the same 201 response has `shortCode: "My-Resume_1"` and ends `shortUrl` with `/My-Resume_1`. The alias must match `^[A-Za-z0-9_-]{3,16}$`. LinkForge preserves its exact spelling and case so a published URL matches what was requested. `My-Resume_1` and `my-resume_1` are distinct.
+## Request flows
 
-- An omitted or explicit JSON `null` alias requests a random seven-character code.
-- Empty, whitespace-only, or otherwise invalid strings return 400 `INVALID_ALIAS`.
-- Numbers, booleans, arrays, and objects return 400 `MALFORMED_JSON`.
-- The case-insensitive reserved names are `api`, `auth`, `admin`, `login`, `register`, `logout`, `health`, `actuator`, `swagger`, `swagger-ui`, `v3`, `webjars`, `error`, `assets`, `static`, and `favicon`. They protect current and conventional infrastructure paths. Requests for a reserved name return 400 `RESERVED_ALIAS`, including the two-character `v3`. Legacy codes remain eligible for lookup wherever MVC selects the redirect controller.
-- A taken code returns 409 `ALIAS_ALREADY_EXISTS`. This reveals occupancy and supplies no owner or destination details.
+The sequences show the relevant service boundaries after routing and any applicable quota check. Optional components are shown enabled.
 
-### Set link expiration
+### 1. Registration
 
-Add an optional `expiresAt` value when creating a random link or custom alias.
-
-```json
-{"originalUrl":"https://example.com/event","customAlias":"college-event","expiresAt":"2027-01-01T12:00:00Z"}
+```mermaid
+sequenceDiagram
+    Client->>AuthService: Register with name, email and password
+    AuthService->>DB: Check normalized email
+    AuthService->>BCrypt: Encode exact password with cost 12
+    BCrypt-->>AuthService: Salted password hash
+    AuthService->>DB: Insert and flush in a fresh transaction
+    alt Unique email
+        AuthService-->>Client: 201 public profile
+    else Concurrent duplicate
+        AuthService-->>Client: 409 EMAIL_ALREADY_EXISTS
+    end
 ```
 
-Use an ISO-8601 date and time with an explicit offset, such as `2027-01-01T12:00:00Z` or `2027-01-01T17:30:00+05:30`. Use a future timestamp for your run. Both examples represent the same instant. The application stores and returns UTC instants and truncates fractional seconds to PostgreSQL's microsecond precision. After normalization, expiration must be strictly in the future and at most 3,650 days ahead. This bound keeps API dates in a practical range. Omitted and null fields mean the link has no expiration. Invalid timestamps, missing offsets, and unsupported JSON types return 400 `INVALID_EXPIRATION`. A broken JSON document returns 400 `MALFORMED_JSON`. Ownership comes from the verified token. Client-supplied `deletedAt`, `status`, or owner fields have no effect.
+The initial check avoids unnecessary hashing for known duplicates. Hashing runs outside the insert transaction. Only the unique constraint can settle concurrent claims.
 
-The creation and private metadata responses add `expiresAt` and `status` to the four existing fields. The service derives status on demand. A deletion timestamp means `DELETED`. Otherwise an expiration equal to or earlier than the current time means `EXPIRED`. All other links are `ACTIVE`.
+### 2. Login and authenticated requests
 
-### List and retrieve your links
-
-`GET /api/v1/urls?page=0&size=20` is an authenticated endpoint that was unavailable in Phase 2. Pages are zero-based. `page` defaults to 0 and accepts 0–10,000. `size` defaults to 20 and accepts 1–100. Invalid values return 400 `INVALID_PAGINATION`. Responses use `Cache-Control: no-store`.
-
-```json
-{
-  "content": [{
-    "originalUrl": "https://example.com/article",
-    "shortCode": "aB7xK9p",
-    "shortUrl": "http://localhost:8080/aB7xK9p",
-    "createdAt": "2026-12-06T08:00:00Z",
-    "expiresAt": null,
-    "status": "ACTIVE"
-  }],
-  "page": 0,
-  "size": 20,
-  "totalElements": 1,
-  "totalPages": 1
-}
+```mermaid
+sequenceDiagram
+    Client->>LoginService: Email and password
+    LoginService->>Provider: Authenticate normalized email
+    Provider->>DB: Load account and stored hash
+    Provider->>BCrypt: Verify password
+    Provider-->>LoginService: Authenticated account ID
+    LoginService->>Tokens: Sign access token
+    LoginService-->>Client: 200 Bearer token and lifetime
+    Client->>Security: Protected GET with token
+    Security->>Security: Verify signature and claims
+    Security->>Accounts: Resolve verified subject
+    Accounts->>DB: Check current account
+    Accounts-->>Client: 200 profile
 ```
 
-PostgreSQL filters rows and totals by the verified owner. The order is newest creation time first, then highest database ID for tied timestamps. A supported page past the end returns 200 with an empty `content` array and the owner's totals. Offset pagination skips `page × size` rows. Large offsets can cost more, and inserts between requests can shift page boundaries.
+Unknown accounts and incorrect passwords share a generic 401. The immutable account ID stays stable if profile data changes.
 
-`GET /api/v1/urls/{shortCode}` returns metadata for an owned active or expired link, with `Cache-Control: no-store`. Listings and their totals include active and expired links and exclude deleted rows. Deleted links, unknown valid codes, links owned by someone else, and anonymous legacy links all return 404 `URL_NOT_FOUND` on private detail. Malformed codes follow the standard unmatched-route response. The repository looks up links by both code and owner, preventing a caller from reading another account's metadata by changing a code. This is protection against insecure direct object references, also called broken object-level authorization.
+### 3. Authenticated creation
 
-### Delete an owned link
-
-Send `DELETE /api/v1/urls/{shortCode}` with your Bearer token. An owner can delete an active or expired link and receives **204 No Content**. The database sets `deleted_at` once and retains the row. Repeating the request returns 204 with the original deletion timestamp preserved. Unknown, foreign, and anonymous legacy links return 404. Missing or invalid tokens return 401. The deleted code remains reserved by the original row, so references shared in the past cannot be redirected to a new destination.
-
-### Resolve a short URL
-
-`GET /{shortCode}` returns `302 Found` for an active link, with the original destination in `Location`, `Cache-Control: no-store`, and an empty body. Expired or deleted links return **410** ProblemDetail with `URL_EXPIRED` or `URL_DELETED`, `no-store`, and no `Location`. Deletion takes priority when both apply. This is checked on each request. A 302 already delivered before deletion cannot be revoked. The route remains public when MVC selects the redirect controller. A well-formed but unallocated code returns `URL_NOT_FOUND`. Unmatched paths retain `RESOURCE_NOT_FOUND`. Use `curl -i` without `-L` to inspect the response.
-
-### Register a user
-
-`POST /api/v1/auth/register` accepts `Content-Type: application/json`. Use a disposable account in a local test environment.
-
-```json
-{"name":"Example Person","email":"Person.Name+demo@example.test","password":"example-only-passphrase"}
+```mermaid
+sequenceDiagram
+    Client->>Service: POST URL and optional alias and expiry
+    Service->>DB: Confirm account from JWT subject
+    Service->>Service: Validate destination and allocation inputs
+    loop One custom claim or up to five random attempts
+        Service->>DB: Fresh transaction with owner reference
+        alt Unique code
+            DB-->>Service: Commit new link
+            Service-->>Client: 201 link metadata
+        else Code constraint conflict
+            DB-->>Service: Roll back attempt
+            Service->>Service: Retry random code or return 409 for alias
+        end
+    end
 ```
 
-The API returns `201 Created` with a generated ID and timestamp.
+Each insert uses `REQUIRES_NEW` so a failed PostgreSQL transaction cannot poison a later attempt. The first success ends allocation. Only SQLSTATE 23505 for `urls_short_code_key` qualifies. Exhausting the random budget returns 503.
 
-```json
-{"id":1,"name":"Example Person","email":"person.name+demo@example.test","createdAt":"2026-12-06T07:30:00Z"}
+### 4. Public redirect on a cache hit
+
+```mermaid
+sequenceDiagram
+    Reader->>Service: GET exact code
+    Service->>Cache: Acquire stripe and read
+    Cache->>Redis: Check positive TTL and fetch JSON
+    Redis-->>Cache: URL ID, destination, expiry and generation
+    Cache-->>Service: Current generation entry
+    Service->>Service: Validate destination and remaining lifetime
+    Service-->>Reader: 302 Location with no-store
 ```
 
-- The name is required, supports Unicode, and is limited to 100 Unicode code points after trimming surrounding whitespace. Control characters are rejected.
-- The email is required. LinkForge trims surrounding whitespace and lowercases the address with `Locale.ROOT`. It accepts ASCII dot-atom addresses with a dotted domain, up to 254 characters overall. Dots and plus tags are preserved. Email delivery and ownership verification are outside this phase.
-- The password is required and must have at least 15 Unicode code points and at most 72 UTF-8 bytes. The byte limit comes from BCrypt. LinkForge rejects oversized passwords before hashing and preserves spaces and Unicode exactly as submitted. There are no character-class rules.
+The cached URL ID lets analytics record the event without a synchronous destination lookup.
 
-Flyway V2 adds `users` with a generated `BIGINT` ID, `VARCHAR(100)` name, `VARCHAR(254)` email, `VARCHAR(255)` password hash, and `TIMESTAMPTZ` creation time. All fields are required. A check constraint requires lowercase ASCII email storage. The named `users_email_key` constraint enforces uniqueness for that canonical form.
+### 5. Public redirect on a cache miss
 
-Registration checks for an existing address before hashing with BCrypt cost 12 and a fresh salt. Hashing completes before the short insert transaction starts. If two requests race, PostgreSQL decides which insert succeeds. Only a violation of `users_email_key` becomes a duplicate-email response. Registration creates an account without a login session or token.
-
-### Sign in and retrieve the current user
-
-Send `POST /api/v1/auth/login` with `Content-Type: application/json` and the credentials of a registered test account.
-
-```json
-{"email":"Person.Name+demo@example.test","password":"example-only-passphrase"}
+```mermaid
+sequenceDiagram
+    Reader->>Service: GET exact code
+    Service->>Cache: Read under the code stripe
+    Cache-->>Service: Miss or expired entry
+    Service->>DB: Find by exact code
+    alt Active and valid
+        Service->>Cache: Store with finite TTL if safe
+        Service-->>Reader: 302 Location
+    else Inactive
+        Service-->>Reader: 410 deleted or expired
+    else Missing
+        Service-->>Reader: 404
+    end
 ```
 
-On success, HTTP 200 includes `Cache-Control: no-store` and `Pragma: no-cache`.
+The database resolves expired cache entries again because deletion takes precedence over expiration. Missing, invalid and inactive destinations are never cached.
 
-```json
-{"accessToken":"<signed access token>","tokenType":"Bearer","expiresIn":900}
+### 6. Asynchronous recording
+
+```mermaid
+sequenceDiagram
+    Controller->>Request: Attach URL ID and resolution time
+    Controller-->>Reader: 302 response
+    Recorder->>Request: Check completed GET and consume marker
+    Recorder->>Recorder: Reduce headers to domain and family labels
+    Recorder-)Executor: Submit immutable event
+    alt Accepted
+        Executor->>DB: Insert in worker transaction
+        Executor->>Counters: Record persistence or failure
+    else Queue saturated
+        Recorder->>Counters: Record dropped submission
+    end
 ```
 
-Send `GET /api/v1/auth/me` with `Authorization: Bearer <access token>`. HTTP 200 returns the ID, name, email, and creation timestamp of the account named by the verified token subject and sets `Cache-Control: no-store`.
+A click represents successful server-side resolution. It cannot establish page loading, a unique person or a human visit. Private reads, rejected requests, HEAD and repeat dispatches do not count.
 
-| Method and path | Access |
-| --- | --- |
-| `POST /api/v1/auth/register` | Public |
-| `POST /api/v1/auth/login` | Public |
-| `GET /api/v1/health` | Public |
-| `POST /api/v1/urls` | Valid Bearer access token |
-| `GET /api/v1/urls` | Valid Bearer access token, own links only |
-| `GET /api/v1/urls/{shortCode}` | Valid Bearer access token, link owner only |
-| `DELETE /api/v1/urls/{shortCode}` | Valid Bearer access token, link owner only |
-| `GET /{shortCode}` | Public when MVC selects the redirect for a random code or custom alias |
-| `GET /api/v1/auth/me` | Valid Bearer access token |
-| Other mapped endpoints | Denied by default |
+### 7. Owner deletion
 
-Unmapped paths and normal MVC routing errors still receive their usual HTTP errors. Use the listed methods for public access. The filter chain does not grant automatic public access to HEAD, OPTIONS, or static resources.
-
-### HTTP errors
-
-Errors use `application/problem+json` with the RFC 9457 fields and a stable `errorCode` extension.
-
-- **400** — `INVALID_URL` for rejected destinations or `MALFORMED_JSON` for missing or unreadable request bodies.
-- **400** — `INVALID_NAME`, `INVALID_EMAIL`, or `INVALID_PASSWORD` for a rejected registration field.
-- **400** — `INVALID_LOGIN_REQUEST` for missing or invalid login fields.
-- **400** — `INVALID_PAGINATION` for invalid or out-of-range pagination parameters.
-- **400** — `INVALID_ALIAS` for invalid alias strings or `RESERVED_ALIAS` for reserved names.
-- **400** — `INVALID_EXPIRATION` for unsupported, malformed, non-future or out-of-range expiration values.
-- **401** — `INVALID_CREDENTIALS` for an unknown login email or incorrect password. The response is identical in both cases.
-- **401** — `AUTHENTICATION_REQUIRED` for a protected request without a token, or `INVALID_TOKEN` for an invalid, expired, or unusable token. Bearer failures carry a `WWW-Authenticate` challenge.
-- **403** — `ACCESS_DENIED` when a recognized identity requests a mapped endpoint it cannot access.
-- **404** — `URL_NOT_FOUND` for a valid code or alias unavailable to the endpoint or caller, or `RESOURCE_NOT_FOUND` for an unmatched route.
-- **405** — `METHOD_NOT_ALLOWED`, with the supported methods in `Allow`.
-- **409** — `EMAIL_ALREADY_EXISTS` when the normalized email is already registered.
-- **409** — `ALIAS_ALREADY_EXISTS` when the exact requested alias is already occupied.
-- **410** — `URL_EXPIRED` or `URL_DELETED` for an inactive public short link.
-- **415** — `UNSUPPORTED_MEDIA_TYPE` for an unsupported request content type.
-- **Other MVC client errors** — `REQUEST_ERROR`, including HTTP 406.
-- **503** — `SHORT_CODE_GENERATION_FAILED` after five collisions or `DATABASE_UNAVAILABLE` for a JDBC connection failure.
-- **500** — `INTERNAL_ERROR` for unexpected failures, including an invalid stored destination.
-
-```json
-{
-  "type": "about:blank",
-  "title": "Not Found",
-  "status": 404,
-  "detail": "No URL exists for this short code.",
-  "instance": "/NoRow42",
-  "errorCode": "URL_NOT_FOUND"
-}
+```mermaid
+sequenceDiagram
+    Owner->>Service: DELETE with verified subject
+    Service->>Cache: Acquire same stripe as redirect
+    Service->>DB: Set deleted_at for owner and code if null
+    alt Deleted or already deleted by this owner
+        DB-->>Service: Commit
+        Service->>Cache: Invalidate or enter safe bypass
+        Service-->>Owner: 204 empty body
+    else Foreign or missing
+        Service-->>Owner: 404 without invalidation
+    end
 ```
 
-## Local setup
+The conditional update preserves the first timestamp. Repeating the request invalidates again without changing ownership or the original deletion time. Previously delivered redirects cannot be recalled.
 
-Use JDK 21 and PostgreSQL 18.7. The wrapper can download the pinned Maven distribution on first use. Run the commands below from the directory containing `pom.xml`.
+## Database architecture
 
-### Create development and test databases
-
-Connect with a PostgreSQL administrator account using `psql -h localhost -p 5432 -U postgres -d postgres -W`. On Windows, the executable is typically at `C:\Program Files\PostgreSQL\18\bin\psql.exe`.
-
-Run the following in `psql` for a new local setup. The two `\password` commands prompt for separate passwords. Create the test role and database only if you intend to run integration tests without Docker.
-
-```sql
-CREATE ROLE linkforge_app LOGIN;
-\password linkforge_app
-CREATE DATABASE linkforge_db OWNER linkforge_app;
-
-CREATE ROLE linkforge_test LOGIN;
-\password linkforge_test
-CREATE DATABASE linkforge_test_db OWNER linkforge_test;
+```mermaid
+erDiagram
+    USERS o|--o{ URLS : owns
+    URLS ||--o{ CLICK_EVENTS : receives
+    USERS {
+        bigint id PK
+        varchar name
+        varchar email UK
+        varchar password_hash
+        timestamptz created_at
+    }
+    URLS {
+        bigint id PK
+        bigint user_id FK
+        text original_url
+        varchar short_code UK
+        timestamptz created_at
+        timestamptz expires_at
+        timestamptz deleted_at
+    }
+    CLICK_EVENTS {
+        bigint id PK
+        bigint url_id FK
+        timestamptz clicked_at
+        varchar referrer_domain
+        varchar browser
+        varchar operating_system
+        varchar device_type
+    }
 ```
 
-### Environment variables
+The five [Flyway migrations](src/main/resources/db/migration) evolve the schema in order. All primary keys are database-generated BIGINT identities.
 
-- `DB_URL` defaults to `jdbc:postgresql://localhost:5432/linkforge_db`.
-- `DB_USERNAME` and `DB_PASSWORD` are required for the packaged application.
-- `APP_BASE_URL` defaults to `http://localhost:8080`. It controls generated links and is independent of server binding or network exposure.
-- `JWT_SECRET_BASE64` is required. Supply a standard Base64-encoded key of at least 32 random bytes. Key length alone cannot establish randomness.
-- `JWT_ISSUER` defaults to `linkforge`. `JWT_AUDIENCE` defaults to `linkforge-api`. Set `JWT_ACCESS_TOKEN_TTL_SECONDS` between 60 and 3,600. Its default is 900 seconds.
-- `TEST_DB_URL`, `TEST_DB_USERNAME`, and `TEST_DB_PASSWORD` are used together when selecting a dedicated integration database. Its JDBC URL must point to the exact database name `linkforge_test_db` and use a single host without URL options. Keep the test role and database separate from development.
-
-[.env.example](.env.example) lists the variables. Spring Boot does not automatically load a standard `.env` file. Set variables in the launching shell or specify them in a local IDE run configuration.
-
-### Windows PowerShell
-
-```powershell
-$env:JAVA_HOME = 'C:\path\to\jdk-21'
-$env:Path = "$env:JAVA_HOME\bin;$env:Path"
-.\mvnw.cmd -version
-
-$env:DB_URL = 'jdbc:postgresql://localhost:5432/linkforge_db'
-$env:DB_USERNAME = 'linkforge_app'
-$env:DB_PASSWORD = (Get-Credential -UserName $env:DB_USERNAME -Message 'Development database password').GetNetworkCredential().Password
-$env:APP_BASE_URL = 'http://localhost:8080'
-$jwtBytes = New-Object byte[] 32
-$rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-try {
-    $rng.GetBytes($jwtBytes)
-    $env:JWT_SECRET_BASE64 = [Convert]::ToBase64String($jwtBytes)
-} finally {
-    $rng.Dispose()
-    [Array]::Clear($jwtBytes, 0, $jwtBytes.Length)
-}
-.\mvnw.cmd spring-boot:run
-```
-
-To run the JAR after verification, use `java -jar target/linkforge-1.0.0.jar` in the same shell. Use Ctrl+C to stop the application. A localhost address is reachable from the machine that opens it.
-
-### Linux and macOS
-
-Set `JAVA_HOME` to your JDK 21 directory and run these commands from Bash or Zsh. Using `sh ./mvnw` also works if the executable bit was lost in a Windows copy.
-
-```sh
-export JAVA_HOME='/path/to/jdk-21'
-export PATH="$JAVA_HOME/bin:$PATH"
-sh ./mvnw -version
-
-export DB_URL='jdbc:postgresql://localhost:5432/linkforge_db'
-export DB_USERNAME='linkforge_app'
-if [ -n "${ZSH_VERSION-}" ]; then
-  read -rs 'DB_PASSWORD?Development database password: '
-else
-  read -rs -p 'Development database password: ' DB_PASSWORD
-fi
-printf '\n'
-export DB_PASSWORD
-export APP_BASE_URL='http://localhost:8080'
-export JWT_SECRET_BASE64="$(openssl rand -base64 32)"
-sh ./mvnw spring-boot:run
-```
-
-### IntelliJ IDEA
-
-1. Open this directory as a Maven project. In **File > Project Structure > Project**, select JDK 21 as the Project SDK and Java 21 as the language level.
-2. In **Settings > Build, Execution, Deployment > Build Tools > Maven**, select the wrapper as Maven home. Under **Runner**, select JDK 21 for the JRE.
-3. In **Run > Edit Configurations**, create or edit an Application configuration for `com.linkforge.LinkForgeApplication`. Select the project module and JDK 21 JRE. Supply `DB_URL`, `DB_USERNAME`, `DB_PASSWORD`, and `JWT_SECRET_BASE64` in **Environment variables**, or launch IntelliJ from a shell with those variables set. `APP_BASE_URL` and JWT claim settings are optional. Leave **Store as project file** off to keep any local values out of the shared configuration.
-4. For a Maven test run with dedicated PostgreSQL, set `TEST_DB_*` in its own local run configuration and use JDK 21.
-
-### Smoke check
-
-From another terminal on Windows, while the application is running:
-
-```powershell
-$base = 'http://localhost:8080'
-curl.exe -i "$base/api/v1/health"
-$body = @{ originalUrl = 'https://example.com/a%2Fb?q=a%2Bb&lang=en#part' } | ConvertTo-Json
-# Set $accessToken from your login response in this local session.
-$headers = @{ Authorization = "Bearer $accessToken" }
-$link = Invoke-RestMethod -Uri "$base/api/v1/urls" -Method Post -Headers $headers -ContentType 'application/json' -Body $body
-Invoke-RestMethod -Uri "$base/api/v1/urls?page=0&size=20" -Headers $headers
-curl.exe -i "$base/$($link.shortCode)"
-curl.exe -i "$base/bad.code"
-```
-
-In Postman, send the registration example as raw JSON to `http://localhost:8080/api/v1/auth/register`. Check the four public fields in the 201 response. Resend with the same email and then with different capitalization. Both should return 409. Try an invalid name, email, and short password separately, followed by malformed JSON. Check the 400 error codes and confirm the response omits sensitive values. Repeat the V1 health, URL creation, and redirect checks above.
-
-For authentication, send the login example with **Authorization > No Auth**. In a separate GET request to `/api/v1/auth/me`, choose **Authorization > Bearer Token** and paste the access token in the token field. Check the current account and `no-store`. Repeat without a token, with a changed token, and after expiration plus the 30-second clock-skew allowance. Expect 401 with a Bearer challenge. Compare incorrect-password and unknown-email login responses. Keep the token local to Postman and out of shared collections and exports.
-
-Register and log in as two disposable accounts. Create at least two links with A and one with B. List links under each token and compare the owner-scoped totals. Set `size=1` for A and check pages 0 and 1, then try `size=0` for `INVALID_PAGINATION`. Fetch one of A's links through the private endpoint using both tokens. Expect 200 for A and 404 for B. Remove authorization and confirm that creation and private reads return 401, while both public short links still return 302. Disable automatic redirects to inspect the original response.
-
-For Phase 4, use A's token to create a random link with the field omitted and another with `"customAlias": null`. Create a link with a fresh mixed-case alias such as `My-Resume_1` and confirm the exact spelling in the response. Resubmit it as A and B and try claiming the first random code as an alias. Each duplicate should return 409. Try an empty alias, a path containing a slash, a non-string alias, and `SwAgGeR` to compare the three 400 error contracts. Open the exact alias publicly with redirects disabled, then fetch its private details as both users. Confirm that A's listing includes random and custom links.
-
-For Phase 5, create a link without expiration and a custom alias that expires shortly. Inspect the public response before and after its timestamp with redirect following disabled. As B, try to delete A's link and expect 404. As A, delete it twice and expect an empty 204 both times. Verify the public 410, private 404, listing totals, and a 409 when attempting to reclaim an expired or deleted alias.
-
-## Automated tests
-
-With all `TEST_DB_*` variables absent, integration tests use Docker and a disposable Testcontainers PostgreSQL 18.7 server. Without Docker, explicitly set all three variables for a dedicated PostgreSQL database.
-
-```powershell
-$env:TEST_DB_URL = 'jdbc:postgresql://localhost:5432/linkforge_test_db'
-$env:TEST_DB_USERNAME = 'linkforge_test'
-$env:TEST_DB_PASSWORD = (Get-Credential -UserName $env:TEST_DB_USERNAME -Message 'Test database password').GetNetworkCredential().Password
-.\mvnw.cmd -B clean verify
-```
-
-On Linux or macOS, export the corresponding variables and use `sh ./mvnw -B clean verify`. Unit and MVC tests can run independently without PostgreSQL or Docker.
-
-```powershell
-.\mvnw.cmd '-Dtest=PostgresTestDatabaseTests,ShortCodeGeneratorTests,UrlServiceTests,UrlControllerTests,HealthControllerTests,RedirectControllerTests,GlobalExceptionHandlerTests' test
-```
-
-Integration tests apply Flyway and validate the JPA schema. Repository tests roll back their writes. Tests that exercise committed transactions or real HTTP requests clean up by their own unique destination values. Keep the dedicated test database exclusive to the suite during verification.
-
-If the wrapper cannot use the cache or download Maven, select JDK 21 and invoke an existing Maven 3.9.15 installation or the exact `bin\mvn.cmd` from a trusted cached 3.9.15 distribution:
-
-```powershell
-& 'C:\path\to\apache-maven-3.9.15\bin\mvn.cmd' -B clean verify
-```
-
-[GitHub Actions](.github/workflows/ci.yml) uses Java 21 and a PostgreSQL 18.7 service with throwaway job credentials. Those credentials exist only to initialize and use the service container for one job. Application credentials remain private and are never needed by CI.
-
-## V2 Phase 8 click analytics
-
-A click means LinkForge resolved a public GET to 302. Repeats, bots and link previews can count. A click says nothing about a human visitor or a completed page load. Both Redis hits and PostgreSQL lookups qualify. HEAD, private reads, creation, rejected requests and lifecycle errors do not count.
-
-V5 adds an empty click_events table. Recording defaults off. Reads remain available for earlier events. Set these variables in the application environment or IntelliJ run configuration, then restart.
-
-| Variable | Default | Bounds |
-|---|---:|---|
-| ANALYTICS_ENABLED | false | true or false |
-| ANALYTICS_ASYNC_CORE_POOL_SIZE | 2 | 1–16 |
-| ANALYTICS_ASYNC_MAX_POOL_SIZE | 4 | core–16 |
-| ANALYTICS_ASYNC_QUEUE_CAPACITY | 1000 | 1–10000 |
-| ANALYTICS_MAX_RANGE_DAYS | 90 | 1–366 |
-| RATE_LIMIT_ANALYTICS_MAX_REQUESTS | 30 | 1–1000000 |
-
-Use a Bearer token on all six GET routes under `/api/v1/urls/{shortCode}/analytics`. Active and expired links are visible only to their owner. Missing or invalid authentication gives 401. Unknown, foreign, deleted and ownerless links give 404. Database connection failures give 503 DATABASE_UNAVAILABLE. With RATE_LIMIT_ENABLED all reports share one per-account quota per window. A 429 includes Retry-After. Redis outages allow reads through to normal authorization and PostgreSQL.
-
-| Suffix | Result |
+| Migration | Invariant and access pattern |
 |---|---|
-| none | Lifetime total and latest time, plus UTC calendar counts ending today |
-| /daily | Ascending dates including days with zero clicks |
-| /referrers, /devices, /browsers, /os | Top 50 labels ordered by descending clicks then ascending label, with the omitted sum in otherClicks |
+| V1 · URLs | `short_code VARCHAR(16) COLLATE "C"` is globally unique and case-sensitive. |
+| V2 · Users | A check requires lowercase printable ASCII email without spaces. A unique constraint prevents duplicate normalized identities. |
+| V3 · Ownership | Nullable `user_id` preserves anonymous legacy redirects. New writes require a verified account. The owner index orders by `user_id, created_at DESC, id DESC`. |
+| V4 · Lifecycle | Nullable timestamps derive status at read time. Deletion wins, then expiry at or after the deadline, otherwise active. No scheduler is required. |
+| V5 · Events | Each event references a URL. An index on `url_id, clicked_at` supports range aggregation. Soft deletion retains historical rows while hiding reports. |
 
-Example summary for a link with two recorded clicks
+Neither foreign key cascades deletion. Add new migrations for schema changes and keep applied files immutable.
 
-```json
-{"shortCode":"Event-1","totalClicks":2,"todayClicks":1,"last7DaysClicks":2,"last30DaysClicks":2,"lastClickedAt":"2026-12-19T10:00:00Z"}
-```
+## Security architecture
 
-With no clicks every count is zero and lastClickedAt is null. Only daily and breakdown routes filter dates. Use inclusive YYYY-MM-DD parameters, for example `/daily?from=2026-12-18&to=2026-12-19`. The end defaults to today. An omitted start covers seven days ending on that end, capped by the configured maximum. Invalid, reversed, future and excessive ranges give 400 INVALID_DATE_RANGE.
+- **Credentials.** Registration requires 15 or more Unicode code points within BCrypt's 72-byte UTF-8 input limit. Passwords retain spaces and Unicode. BCrypt uses fresh salts. A duplicate registration returns 409, which can reveal account existence.
+- **Tokens.** Spring Security validates HS256, access-token type, issuer, audience, subject and time claims with 30 seconds of clock skew. Access tokens default to 900 seconds. Bearer headers replace login sessions. Revisit CSRF protection if authentication moves to cookies. There is no immediate per-token revocation, refresh flow, MFA or email verification.
+- **Resource boundaries.** Private queries combine the verified owner ID with the exact code. Foreign, unknown, deleted and ownerless records produce the same private 404. This limits broken object-level authorization and enumeration. Public redirects still distinguish inactive codes, and a 409 alias response reveals occupancy.
+- **Input boundaries.** HTTP(S) destinations require a host, exclude embedded credentials and have a 2,048-character limit. Syntax checks cannot guarantee destination safety. Aliases match `[A-Za-z0-9_-]{3,16}` without trimming. Reserved infrastructure names are checked case-insensitively on allocation. Expiration requires a future timestamp with an explicit offset, at most 3,650 days ahead.
+- **Data minimization.** Click rows omit IP addresses, full referrers, raw user agents, cookies and tokens. Domain and device labels are approximate, spoofable and potentially sensitive. Protect Redis too, since redirect destinations may contain query parameters.
+- **Exposure.** Security permits the selected public redirect controller and specific public methods. Other mapped handlers default to denial. Keep credentials external, restrict documentation to trusted environments and use HTTPS outside local development.
 
-```json
-[{"date":"2026-12-18","clicks":1},{"date":"2026-12-19","clicks":1}]
-```
+## Performance and reliability
 
-Example devices response
+### Redirect cache
 
-```json
-{"totalClicks":2,"items":[{"label":"Desktop","clicks":1},{"label":"Unknown","clicks":1}],"otherClicks":0}
-```
+The [redirect cache](src/main/java/com/linkforge/cache/RedirectCache.java) stores JSON under `linkforge:redirect:v2:{shortCode}`. Entries expire after the shorter of the configured TTL (300 seconds by default) and remaining link lifetime. A positive Redis TTL, matching process generation, valid destination and live expiration are required. The HTTP response still instructs clients not to store it.
 
-Writes are asynchronous and best effort. Poll for visibility. A full queue drops work, and failures or crashes can lose events. Domains and broad device labels are approximate, unverified and potentially sensitive. No visitor identity is derived. The cache now uses v2 keys with a URL ID so a hit needs no database lookup for the destination. See [architecture](docs/architecture.md) for the pipeline and [the manual guide](docs/phase8-verification.md) for setup, tests and limitations.
+A warm hit removes the PostgreSQL destination lookup. Recording a click can still write to PostgreSQL asynchronously. On a miss, an unavailable database can produce 503. On Redis failure, the process bypasses the redirect cache and uses PostgreSQL. Restarting creates a new generation that rejects pre-restart entries.
 
-Run the additional integration suite with the same isolated TEST_DB_* and TEST_REDIS_PORT as the other Redis suites.
+**Consistency boundary:** 256 JVM-local lock stripes coordinate cache fills with deletion through commit and invalidation. This prevents a slow reader from repopulating an entry after a supported deletion in the same process. Codes sharing a stripe may wait for each other. These locks cannot coordinate multiple replicas or direct database edits.
 
-```powershell
-.\mvnw.cmd -B "-Dtest=AnalyticsIT,AnalyticsFallbackIT,ClickWorkerIT" test
-```
+### Traffic protection
 
-## V2 Phase 7 request limits
+When enabled, an MVC interceptor runs after Spring Security and before controller work. The [Lua script](src/main/resources/redis/consume.lua) starts a window on the first request, attaches an expiry atomically and increments only while below quota. Redis serializes each script, so concurrent callers sharing a key cannot independently spend the same remaining slot.
 
-Authentication identifies the caller. Rate limiting bounds how often the caller can reach expensive operations, including BCrypt and link creation. Enable it explicitly with `RATE_LIMIT_ENABLED=true` (default false). `RATE_LIMIT_WINDOW_SECONDS` defaults to 60 and accepts 1–86400. Each maximum accepts 1–1000000. All four combinations of the cache and limiter switches are supported.
+| Policy | Default per 60 seconds | Identity | Limiter unavailable |
+|---|---:|---|---|
+| Register, login | 5 each | Client IP | 503 |
+| Create | 20 | Account | 503 |
+| List, details | 60 each | Account | Continue |
+| Delete | 20 | Account | Continue |
+| All analytics routes together | 30 | Account | Continue |
+| All public redirects together | 120 | Client IP | Continue |
 
-| Method and path | Identity | Requests per window | Variable | Redis unavailable |
-| --- | --- | ---: | --- | --- |
-| POST /api/v1/auth/register | IP | 5 | RATE_LIMIT_REGISTER_MAX_REQUESTS | 503 |
-| POST /api/v1/auth/login | IP | 5 | RATE_LIMIT_LOGIN_MAX_REQUESTS | 503 |
-| POST /api/v1/urls | User | 20 | RATE_LIMIT_CREATE_MAX_REQUESTS | 503 |
-| GET /api/v1/urls | User | 60 | RATE_LIMIT_LIST_MAX_REQUESTS | Continue |
-| GET /api/v1/urls/{shortCode} | User | 60 | RATE_LIMIT_DETAILS_MAX_REQUESTS | Continue |
-| DELETE /api/v1/urls/{shortCode} | User | 20 | RATE_LIMIT_DELETE_MAX_REQUESTS | Continue |
-| GET /{shortCode} | IP | 120 | RATE_LIMIT_REDIRECT_MAX_REQUESTS | Continue |
-| GET /api/v1/health and GET /api/v1/auth/me | — | Unlimited | — | Continue |
+These are configurable defaults. Health and current profile have no policy. A verified account keeps its quota across tokens. Changing aliases or query parameters cannot reset the counter. The direct peer address is used for public policies, so review proxy handling and shared NAT before deployment.
 
-The first admitted request starts the fixed window for that policy and identity. The smaller authentication quotas limit password work, writes have a moderate budget, and reads have more room. These initial values require workload-specific tuning. A selected request consumes quota before body parsing, including malformed JSON, bad credentials, validation failures, unknown aliases and business conflicts. Success never resets the counter. Security rejects missing or invalid credentials first. Unmatched paths and unsupported methods retain their MVC errors. Once exhausted, the limit takes precedence over controller validation, redirects and lifecycle errors.
+Rejected requests return **429** with a positive `Retry-After` rounded up to seconds. Rejections do not extend the window. Bursts across window boundaries remain possible. Redis eviction can discard counters. Fail-closed operations return `RATE_LIMITER_UNAVAILABLE` when no reliable decision is possible. Fail-open operations still enforce authentication, ownership and lifecycle rules. Quota recovery is independent of redirect-cache recovery.
 
-A rejection returns 429 `RATE_LIMIT_EXCEEDED` with `Retry-After` rounded up to at least one second. An unavailable decision for registration, login or creation returns 503 `RATE_LIMITER_UNAVAILABLE`. Both use path-only ProblemDetail, no-store and no Location. Other operations continue with normal ownership and lifecycle checks. A Redis timeout can consume quota even if the result is lost. LinkForge never replays that attempt. After a one-second cooldown a later request can reconnect. The redirect cache retains its separate process-wide bypass until restart.
+### Database and worker pressure
 
-Public quotas use the direct socket peer. Forwarding headers are ignored. Clients behind NAT share a quota, while rotating addresses can evade IP limits. Behind a proxy, deploy trusted source restrictions and strip spoofable headers at the boundary before configuring trusted address resolution. Without that setup the proxy itself shares one quota. User quotas use the verified JWT subject across tokens, aliases and query strings.
+- Indexed owner queries paginate at the database with a stable ID tie-breaker. Offset pagination becomes more expensive on deep pages and can shift between requests during writes.
+- The click executor defaults to two core threads, four maximum and 1,000 queued tasks. Saturation drops submissions instead of moving database work onto the redirect thread. Counters distinguish submitted, persisted, failed and dropped events.
+- Reports are eventually consistent. A five-second shutdown wait cannot guarantee delivery after a crash. Disabling recording leaves historical reads available. Raw event growth requires a future retention and aggregation policy.
 
-### Local limiter checks
+## Testing and quality
 
-Use a dedicated loopback Redis as described below. Set the same variables in IntelliJ under **Run → Edit Configurations → Environment variables** or in PowerShell. Keep the existing PostgreSQL and JWT settings.
+The [test tree](src/test/java/com/linkforge) combines deterministic clock and validation tests, Mockito service tests, MockMvc security checks and signed-token workflows with PostgreSQL. Integration cases cover collision retries, concurrent alias claims, owner isolation, lifecycle boundaries, cache lookup counts, limiter contention, outage behavior, worker failures and OpenAPI contracts.
 
-```powershell
-$env:RATE_LIMIT_ENABLED = 'true'
-$env:RATE_LIMIT_WINDOW_SECONDS = '15'
-$env:RATE_LIMIT_LOGIN_MAX_REQUESTS = '2'
-$env:RATE_LIMIT_CREATE_MAX_REQUESTS = '1'
-$env:RATE_LIMIT_REDIRECT_MAX_REQUESTS = '3'
-.\mvnw.cmd spring-boot:run
-```
+**Local regression passed on JDK 25.0.2.** The standard and OpenAPI reports cover 302 tests. A separate run against disposable PostgreSQL and Redis verified the remaining 18 integration tests. Across both sets of reports, all 320 test identifiers were distinct, with zero failures, errors or skips.
 
-In Postman disable redirect following. Send two failed logins, then a third with a changed forwarding header. Expect 401, 401, then 429. Inspect the countdown and retry after expiry. Create one link per account and verify a renewed token for the first account still receives 429 during its window. Request four valid aliases from one peer and confirm the fourth response has no Location. On an isolated instance, stop Redis and verify 503 on login while public redirects and authorized deletion continue. Restore Redis, allow the cooldown to pass and repeat. Check that the deleted link still returns 410.
+| Verification group | Passing cases |
+|---|---:|
+| Maven clean verify | 296 |
+| RedisRedirectIT and RateLimitIT | 4 + 5 |
+| AnalyticsIT, AnalyticsFallbackIT and ClickWorkerIT | 9 |
+| OpenApiIT | 6 |
+| **Distinct Maven tests** | **320** |
 
-```powershell
-docker exec linkforge-redis redis-cli --scan --pattern 'linkforge:ratelimit:v1:*'
-docker exec linkforge-redis redis-cli GET 'linkforge:ratelimit:v1:login:ip:7f000001'
-docker exec linkforge-redis redis-cli PTTL 'linkforge:ratelimit:v1:login:ip:7f000001'
-```
+**Configuration verification** passed all 19 default Windows launcher checks, including precedence, redaction and environment isolation, plus two checks for Java 25 selection through `JAVA_HOME` and PATH.
 
-For automated verification use a dedicated PostgreSQL test database and a dedicated Redis test service. Set `TEST_REDIS_PORT` to its loopback port. The Redis suites run separately from standard verification. Run from the project directory.
+**Executable JAR smoke test.** With documentation enabled, the packaged application started on Java 25 against isolated PostgreSQL and Redis. Health, OpenAPI JSON, OpenAPI YAML and the Swagger UI entry page each returned HTTP 200. Earlier compatibility runs also passed the Maven inventory on JDK 21.0.11 and verified health and OpenAPI JSON with the Java 25 build running on Java 21. Repeated runs do not increase the test count.
 
-```powershell
-$env:RATE_LIMIT_ENABLED = 'false'
-$env:REDIS_CACHE_ENABLED = 'false'
-.\mvnw.cmd -B clean verify
-.\mvnw.cmd -B "-Dtest=RedisRedirectIT" test
-.\mvnw.cmd -B "-Dtest=RateLimitIT" test
-```
+**Hosted CI remains pending** until GitHub Actions completes successfully for the latest Phase 9 revision.
 
-Before production use, enable limits explicitly, restrict Redis network and credential access, plan capacity and eviction, verify proxy topology, and tune quotas against actual traffic. Shared Redis memory pressure, eviction, failover and data loss can shorten windows. A counter key encodes the client address reversibly. Treat it as sensitive operational data.
+### Maintainer commands
 
-
-## V2 Phase 6 Redis redirect caching
-
-Redis is an optional in-memory cache. A public redirect checks Redis first. A usable hit avoids the PostgreSQL lookup. A miss reads PostgreSQL and stores only an active link with a valid destination. Missing, expired, deleted, and invalid links are never cached. Private endpoints and authentication always use their existing paths. The HTTP response contract is unchanged, including `Cache-Control: no-store`.
-
-| Environment variable | Default and supported values |
-| --- | --- |
-| `REDIS_CACHE_ENABLED` | `false`. Enable explicitly with `true` |
-| `REDIS_HOST` | `localhost`. Must be nonblank. |
-| `REDIS_PORT` | `6379` (1–65535) |
-| `REDIS_PASSWORD` | Empty for isolated local development. Supply through the environment when needed |
-| `REDIS_DATABASE` | `0`. Must be nonnegative and available on the server |
-| `REDIS_CONNECT_TIMEOUT` | `200ms` (1ms–2s) |
-| `REDIS_TIMEOUT` | `200ms` (1ms–2s) |
-| `REDIS_CACHE_TTL_SECONDS` | `300` (1–3600) |
-
-### Windows setup
-
-Use an existing Docker installation in engine mode. This digest identifies the Redis 8.12.2 image used for verification.
-
-```powershell
-docker version
-docker run -d --name linkforge-redis -p 127.0.0.1:6379:6379 redis@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030
-docker exec linkforge-redis redis-cli PING
-docker stop linkforge-redis
-docker start linkforge-redis
-docker restart linkforge-redis
-```
-
-Expect `PONG` when Redis is ready. Unauthenticated Redis is for isolated loopback development only. Add `REDIS_CACHE_ENABLED=true` to the IntelliJ run configuration environment or set it in the PowerShell session that launches LinkForge. Keep existing database and JWT environment settings. Set the flag to `false` for PostgreSQL-only startup. If connection failures trigger bypass, check Docker, port mapping, credentials, and `PING`, then restart **LinkForge** to create a fresh cache generation. Redis recovery by itself leaves the running application in bypass.
-
-```powershell
-$env:REDIS_CACHE_ENABLED = 'true'
-$env:REDIS_HOST = '127.0.0.1'
-.\mvnw.cmd spring-boot:run
-```
-
-### Verification
-
-Run the baseline suite with the dedicated PostgreSQL test database as usual. Run the Redis suite separately with the same test database and a **dedicated** local Redis instance. The explicit test fails if the Redis test port is absent or its server cannot be reached. CI runs both commands.
+Use a clean shell with Docker running. Leave all `TEST_DB_*` variables unset for Testcontainers or configure a separate `linkforge_test_db` as described in the [isolation guide](docs/environment-configuration.md#isolation-and-troubleshooting). The standard run needs no development secrets.
 
 ```powershell
 .\mvnw.cmd -B clean verify
-$env:TEST_REDIS_PORT = '6379'
-.\mvnw.cmd -B "-Dtest=RedisRedirectIT" test
+.\scripts\test-run-local.ps1 -ExpectedJava 25
 ```
 
-In Postman, disable automatic redirect following. Create a permanent custom alias, request its public URL twice, and expect the same empty 302 with exact `Location`. Enable DEBUG for `com.linkforge.cache` and `com.linkforge.service.UrlService` to compare cache events with PostgreSQL lookups. The integration suite also verifies the repository lookup count directly. Inspect your own keys in local Redis only.
+Use `-ExpectedJava 21` when Java 21 is first on PATH. For the dedicated suites, use a **different** Redis instance on an unused loopback port. In a fresh terminal, use the same pinned image as above.
 
 ```powershell
-docker exec linkforge-redis redis-cli --scan --pattern 'linkforge:redirect:v2:*'
-docker exec linkforge-redis redis-cli PTTL 'linkforge:redirect:v2:your-test-alias'
-docker exec linkforge-redis redis-cli DEL 'linkforge:redirect:v2:your-test-alias'
+$image = 'redis@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030'
+docker run -d --name linkforge-env-test-redis -p 127.0.0.1:6380:6379 $image
+docker port linkforge-env-test-redis
+docker exec linkforge-env-test-redis redis-cli PING
 ```
 
-Repeat with a short-lived link and compare its lower PTTL. Warm a permanent link, attempt deletion as a different owner, then delete as its owner and verify public 410. Stop your isolated Redis instance, delete a warmed fixture, restore Redis, and check the 410 again before and after restarting LinkForge. Use only disposable links for these experiments.
+Only after confirming the dedicated mapping and PONG, run the [suite commands](docs/environment-configuration.md#isolation-and-troubleshooting). CI defines Linux jobs for the complete Maven inventory and Windows launcher jobs for Java 21 and 25. See [workflow configuration](.github/workflows/ci.yml).
 
-To measure performance, use the same dataset, JVM, database, request sequence, and concurrency for enabled and disabled runs. Warm the JVM separately from cache priming. Record database lookup counts, errors, and median and tail latency for matched request counts. PostgreSQL lookup reduction alone does not establish a latency improvement.
+## Scalability roadmap
 
+**From 0 to 1 million users is a planning exercise.** LinkForge has no measured user-capacity or latency claim. Registered accounts, daily active users, simultaneous requests and requests per second measure different things. One widely shared alias can dominate traffic even with very few registered owners.
 
+| Illustrative stage | Decisions to evaluate |
+|---|---|
+| **0–1,000** | Begin with the current single Spring Boot process, PostgreSQL and optional Redis on a simple deployment. Establish backups, a restore drill and a baseline for cold and warm redirects. |
+| **1,000–10,000** | Inspect query plans and indexes, connection-pool waits, cache eligibility, deep offsets, throttling and worker drops. Monitor saturation and scale vertically where measurements justify it. |
+| **10,000–100,000** | Before adding a load balancer and stateless replicas, redesign cache invalidation across nodes or bypass caching. Coordinate shared Redis quotas. Use read replicas only for lag-tolerant queries. Centralize logs, metrics and traces. |
+| **100,000–500,000** | Separate redirect capacity from analytics. Evaluate durable queues, replay-safe workers, time-partitioned events, rollups, Redis high availability and tested disaster recovery. |
+| **500,000–1,000,000** | Consider orchestration, autoscaling, regional failure isolation, replicated databases and multi-region routing. Shard only with a design for global alias uniqueness. Edge acceleration must respect deletion, expiration, quotas and click semantics before changing the current no-store policy. |
 
-## V2 Phase 8 local verification
+### Possible future deployment
 
-On Java 21.0.11, Maven 3.9.15, PostgreSQL 18.7 and Redis 8.12.2, the standard suite passed 288 tests. The four RedisRedirectIT, five RateLimitIT and nine analytics integration cases also passed. This gives 306 distinct passing tests with zero failures, errors or skips. Hosted CI and independent manual verification remain pending.
+```mermaid
+flowchart LR
+    Clients --> Edge[Regional routing and optional edge controls]
+    Edge --> LB[Load balancer]
+    LB --> API[Autoscaled application replicas]
+    API --> RedisHA[(Shared Redis with coordinated invalidation)]
+    API --> Primary[(Authoritative PostgreSQL)]
+    Primary --> Replica[(Read replicas)]
+    API --> Queue[Durable click stream]
+    Queue --> Workers[Independent analytics workers]
+    Workers --> Events[(Partitioned events and rollups)]
+    API --> Events
+    API --> Telemetry[Metrics logs and traces]
+    Workers --> Telemetry
+    Primary --> Recovery[Backups and regional recovery]
+```
 
-The packaged upgrade preserved a V4 link and began with zero events. Six successful GET requests including four concurrent requests produced six rows with one redirect lookup. A simulated insert failure left the redirect intact and incremented the worker failure counter. These are correctness observations. No latency benchmark was run.
+A capacity study would model hot aliases, cache hit rate, read/write mix, geographic distribution and event volume on specified hardware. Load tests should measure throughput, errors and median and tail latency at target traffic. Stress tests should locate saturation and observe recovery. Soak tests should track memory, pool contention, queue growth and storage over time. Validate network partitions, failover, stale reads and restores against explicit recovery objectives before making availability claims.
 
-## V2 Phase 7 verification
+## Project evolution
 
-On Windows with Java 21.0.11, Maven 3.9.15, PostgreSQL 18.7 and Redis 8.12.2, clean verify passed 273 cases, RedisRedirectIT passed 4 and RateLimitIT passed 5. All 282 passed with zero failures, errors or skips. A packaged run admitted three of nine concurrent redirects under a quota of three. It verified quota expiry, cross-account isolation, independent recovery after Redis outages and continued rejection of a deleted link despite a restored cache entry. Hosted CI and manual Phase 7 checks are pending.
+| Milestone | Scope |
+|---|---|
+| V1 | PostgreSQL-backed shortening, random codes, transactional collision retries, public redirects and structured errors. |
+| V2 phases 1–5 | Registration, JWTs, ownership, aliases, pagination, expiration and idempotent soft deletion. Legacy links remain public. |
+| V2 phases 6–8 | Lifecycle-aware caching, atomic quotas and asynchronous analytics with private reports. |
+| V2 phase 9 · local checks passed, hosted CI pending | OpenAPI and Swagger UI, contract checks and local runtime tooling. |
 
-## V2 Phase 6 verification
+The [commit history](https://github.com/Khustar04/LinkForge_URL_Shortner/commits/develop/v2/) records implementation milestones. The Maven artifact version, health payload and API prefix are separate from the project milestone.
 
-- Windows Maven Wrapper clean verify passed 265 tests with zero failures, errors, or skips, including the 259-test Phase 5 baseline.
-- The explicitly selected Redis suite passed 4 tests with zero failures, errors, or skips. The environment used Java 21.0.11, Maven 3.9.15, PostgreSQL 18.7, and Redis 8.12.2.
-- A real cache miss followed by a hit made one PostgreSQL repository lookup across two redirects. No latency benchmark was run.
-- Packaged live checks passed against disposable PostgreSQL and Redis. They covered startup during a Redis outage, exact redirects, shortened TTL, authorized invalidation, and an intentionally restored stale entry that remained unusable before and after restarting LinkForge.
-- Hosted CI execution remains unverified.
+### Future work
 
-## V2 Phase 5 verification
+The existing V3 direction is to evaluate operational monitoring and abuse controls. The following are design proposals without release commitments.
 
-- Windows Maven Wrapper clean verify passed 259 tests with zero failures, errors, or skips.
-- The build used Java 21.0.11, Maven 3.9.15, and a dedicated disposable PostgreSQL 18.7 instance.
-- PostgreSQL integration tests used genuine signed JWTs and an adjustable clock for expiration boundaries.
-- The packaged application upgraded a disposable V3 database to V4 with existing users and links intact. Live requests verified public redirects, expiration, owner-only deletion, private filtering, and code reservation.
+- **Near term** — benchmark realistic traffic, evaluate Prometheus and Grafana, improve local container orchestration and plan key rotation, email verification and account recovery.
+- **Medium term** — consider a responsive owner dashboard with analytics charts, QR codes, bulk creation and custom domains. Evaluate API keys, OAuth2 and roles against concrete use cases.
+- **Long term** — evaluate distributed tracing, durable event processing and the high-availability options above as operational needs emerge.
 
-## V2 Phase 4 verification
+## Engineering concepts
 
-- Windows Maven Wrapper `clean verify` passed 242 tests with Java 21.0.11, Maven 3.9.15, and PostgreSQL 18.7. All 190 baseline cases and 52 new cases passed, with zero failures, errors, or skips.
-- The suite used signed JWTs and PostgreSQL to verify shared-namespace conflicts, exact alias spelling, owner-only metadata, and one successful insert during a concurrent claim. The existing three Flyway migrations are unchanged.
-- The packaged JAR passed two-account checks for omitted and null aliases, case-distinct custom aliases, validation and occupancy errors, anonymous redirects, private ownership, and mixed listings. Concurrent live requests returned one 201 and one 409. A database query confirmed the winning owner, and packaged configuration inspection confirmed environment placeholders.
+| Concept | Where to see it |
+|---|---|
+| Object design and inversion of control | Spring injects a clock, repositories and encoders. Separate alias, token and lifecycle policies keep rules independently testable. |
+| Layered REST design | Controllers expose DTOs and HTTP semantics. Services coordinate work. Repository predicates enforce resource boundaries. |
+| Relational modeling | URLs reference an account once. Event rows reference a link instead of duplicating its destination or owner. |
+| Transactions and concurrency | Unique constraints arbitrate writes, fresh transactions isolate retries and conditional updates make deletion idempotent. |
+| Distributed state and fault tolerance | Redis executes atomic quotas while the local cache coordinator protects a narrower consistency boundary. Each failure path has an explicit fallback. |
+| Asynchronous programming | An immutable event crosses a bounded executor into a separate transaction. The user sees a redirect before reports necessarily reflect it. |
+| Contract verification | OpenAPI inventory tests and CI exercise the public surface across both supported runtimes. |
 
-## V2 Phase 3 verification
+## Author
 
-- Windows Maven Wrapper `clean verify` passed 190 tests with Java 21.0.11, Maven 3.9.15, and PostgreSQL 18.7. All 173 baseline cases and 17 new cases passed, with zero failures, errors, or skips.
-- The PostgreSQL suite verified the V3 foreign key, owner-scoped pagination and retrieval using signed JWTs, collision retries with the same owner, concurrent inserts, and cleanup that preserved unrelated fixtures.
-- The packaged upgrade migrated a database seeded by the pre-V3 JAR. Its existing account could still sign in, and its legacy link retained a null owner and a public redirect. Two-account live checks verified separate listings, owner-scoped totals, uniform private 404 responses, public redirects, and the exact owner IDs stored by PostgreSQL.
+[Khustar Hussain](https://github.com/Khustar04) · [LinkForge repository](https://github.com/Khustar04/LinkForge_URL_Shortner)
 
-## V2 Phase 2 verification
-
-- Windows Maven Wrapper `clean verify` passed 173 tests on Java 21.0.11, Maven 3.9.15, and PostgreSQL 18.7. This includes all 128 Phase 1 baseline tests and 45 new tests, with zero failures, errors, or skips.
-- The executable JAR passed local checks for registration, login, the protected profile, tampered and expired tokens, and public URL creation and redirection. The generated token's signature and configured expiration were verified. Startup without a signing key failed with a configuration error.
-- Both existing Flyway migrations matched their original checksums. The packaged credential settings reference environment variables. GitHub Actions is configured to generate a disposable test key and still needs a hosted run.
-
-## V2 Phase 1 verification
-
-- Windows Maven Wrapper `clean verify` passed 128 tests with Java 21.0.11, Maven 3.9.15, and PostgreSQL 18.7. This includes all 91 V1 tests and 37 registration tests. There were zero failures, errors, or skipped tests.
-- In a disposable database, a link created by the V1 JAR still redirected after the V2 JAR applied the new migration and validated the schema. The V2 JAR also passed the live health, URL creation, redirect, registration, duplicate-email, and invalid-input checks.
-- PostgreSQL integration tests verified the BCrypt byte boundary, password matching and salting, database constraint handling, scoped cleanup, and one successful insert for two concurrent requests for the same normalized email.
-
-## V1 verification baseline
-
-- Windows wrapper version check and `clean verify` passed with Java 21.0.11, Maven 3.9.15, and a dedicated PostgreSQL 18.7 test database. All 91 tests passed, including the original 86. There were zero failures, errors, or skipped tests. The 76 unit and MVC cases, including database-selection unit tests, also passed with all database variables unset.
-- The suite covered real PostgreSQL uniqueness, independent retry transactions, concurrent creation, redirect and error handling, and database selection. A seeded unrelated row survived cleanup and the separate development database was untouched by the suite.
-- The executable and original JARs were inspected after the clean build. Application files contain credential placeholders, and missing credentials produced clear startup errors.
-- The packaged app returned 200 for health, 201 for creation, and 302 for redirection with the exact destination and `no-store`. Live error checks returned 400, 404, and a generic 500 for invalid stored data. A PostgreSQL query confirmed persistence, and both temporary processes were stopped.
-- Mockito uses JVM startup instrumentation in Maven. The dynamic attachment warning did not recur. The JVM still emitted a non-blocking class data sharing warning.
-- Phase 4 recorded 10 manual checks and Phase 5 recorded 13. Those counts are the prior baseline. GitHub Actions and the Docker Testcontainers path are pending execution. The Unix wrapper passed a syntax check on Windows.
-
-## Credential exposure and rotation
-
-Previous copies of `src/main/resources/application.properties`, `target/classes/application.properties`, `target/linkforge-1.0.0.jar`, and `target/linkforge-1.0.0.jar.original` contained literal values for `spring.datasource.username` and `spring.datasource.password`. Treat the old password as exposed. Rotation is a manual release requirement.
-
-1. Connect to the existing PostgreSQL server in an authorized `psql` session as the app role or an administrator. Confirm the target role and server.
-2. Run `\password linkforge_app` for the example role, or substitute the actual affected role name. Enter a new unique password at the prompts. If the password was reused, rotate it where it was reused.
-3. Update `DB_PASSWORD` in the shell or local IntelliJ configuration and restart LinkForge. Update any separately rotated test role through `TEST_DB_PASSWORD`. Confirm the new login and run the smoke check.
-4. Remove only obsolete LinkForge JAR copies and compiled configuration files that still contain the old value. `clean verify` replaces generated copies under the project’s `target/`. Check backups, exported JARs, or other clones separately and review their Git history if available.
-
-API errors omit database diagnostics, stack traces, submitted destinations, and query parameters. Store credentials outside version control and use dedicated roles. Requests to destinations are made by the redirect client. LinkForge allows arbitrary valid HTTP and HTTPS destinations, so a public deployment would need abuse controls. The health response is a simple application status response and does not actively probe database availability.
-
-## Roadmap and limitations
-
-- **V1.0** introduced public creation, persistence, redirects, and standardized API errors.
-- **V2 Phase 1** implements registration and secure password storage.
-- **V2 Phase 2** implements email/password login, HS256 access tokens, and the protected current-user API.
-- **V2 Phase 3** requires authentication for URL creation and adds owner-only detail and paginated listing. Legacy links keep their public redirects.
-- **V2 Phase 4** adds immutable custom aliases in the shared short-code namespace.
-- **V2 Phase 5** adds optional expiration and owner-only soft deletion. A future retention policy must account for retained destinations and link rows while keeping old codes reserved.
-- **V2 Phase 6** adds optional lifecycle-aware Redis caching for public redirects.
-- **V2 Phase 7** adds optional Redis quotas for authentication attempts, link management and public redirects.
-- **V2 Phase 8** adds optional asynchronous click recording and six owner-only reports. Independent manual verification is pending.
-- **V3, planned** — evaluate operational monitoring and abuse controls before wider use.
-
-The explicit HTTP 409 response reveals account existence. The application has no email verification, MFA, refresh tokens, or immediate per-token revocation. Use HTTPS outside local development. Reusing the same signing key across restarts preserves unexpired tokens. Replacing the key invalidates tokens issued under the old key, so a deployed service needs an explicit rotation and reauthentication strategy. This is a local portfolio backend. CI runs the build and tests only.
-
+A backend engineering portfolio project exploring Java and Spring Boot, PostgreSQL data integrity, API security and the trade-offs of shared state and asynchronous processing.

@@ -7,6 +7,10 @@ permissions:
 
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['21', '25']
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -39,7 +43,7 @@ jobs:
       - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: ${{ matrix.java }}
           cache: maven
       - name: Generate an ephemeral JWT test key
         run: printf 'TEST_JWT_SECRET_BASE64=%s\n' "$(openssl rand -base64 32)" >> "$GITHUB_ENV"
@@ -60,3 +64,22 @@ jobs:
           sh ./mvnw -B -Dtest=RedisRedirectIT test
           sh ./mvnw -B -Dtest=RateLimitIT test
           sh ./mvnw -B -Dtest=AnalyticsIT,AnalyticsFallbackIT,ClickWorkerIT test
+          sh ./mvnw -B -Dtest=OpenApiIT test
+
+  windows-launcher:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['21', '25']
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Test the local launcher with temporary fixtures
+        shell: powershell
+        run: .\scripts\test-run-local.ps1 -ExpectedJava ${{ matrix.java }}

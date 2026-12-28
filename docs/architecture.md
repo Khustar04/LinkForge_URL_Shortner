@@ -212,7 +212,7 @@ Nimbus verifies the signature using the locally configured key and a pinned HS25
 
 Spring Security authenticates Bearer headers before controllers run. The chain is stateless, disables form login, HTTP Basic, and request caching, and grants no administrative authorities. It never sets an authentication cookie. CSRF protection is disabled because browsers do not automatically add the application's explicitly supplied Bearer header. Revisit this decision before accepting authentication in cookies. Cross-origin requests receive no application-wide CORS permission.
 
-The [endpoint access list](../README.md#sign-in-and-retrieve-the-current-user) names the public methods and protected profile route. For other requests, the chain checks which MVC handler would run. It allows the existing redirect controller for GET and lets MVC produce its standard routing errors. A mapped route outside the allowlist is denied, even if its path resembles a short code. Internal error dispatches can still render a response.
+The [endpoint access list](../README.md#api-reference) names the public methods and protected profile route. For other requests, the chain checks which MVC handler would run. It allows the existing redirect controller for GET and lets MVC produce its standard routing errors. A mapped route outside the allowlist is denied, even if its path resembles a short code. Internal error dispatches can still render a response.
 
 `AuthenticationEntryPoint` writes 401 ProblemDetail responses and Bearer challenges when authentication is missing or invalid. `AccessDeniedHandler` writes 403 when a verified identity cannot access a mapped endpoint. `GlobalExceptionHandler` handles errors after MVC receives the request, including login validation, incorrect credentials, database failures, and tokens that reference a missing account. Both layers use the same ProblemDetail fields.
 
@@ -736,3 +736,61 @@ flowchart LR
     Queue --> PostgreSQL
 ```
 
+
+## Phase 9 OpenAPI and Swagger UI
+
+OpenAPI provides a versioned, machine-readable description for integration clients. Swagger UI is the interactive HTML client. Springdoc WebMVC UI 3.2.1 is within the [Springdoc compatibility matrix](https://springdoc.org/faq.html) for Boot 4.1.x. LinkForge keeps Boot's managed Spring Framework 7 and Jackson 3. The release label V2 does not change the v1 route prefix or the health payload.
+
+### Generation
+
+```mermaid
+flowchart LR
+    M[MVC mappings] --> S[Springdoc controller scan]
+    A[Operation and DTO annotations] --> S
+    S --> C[OpenApiConfiguration customizer]
+    R[ReportSchemas and ProblemDetail extension] --> C
+    C --> J[OpenAPI JSON]
+    C --> Y[OpenAPI YAML]
+    J --> UI[Swagger UI]
+```
+
+The scan is restricted to com.linkforge.controller. Springdoc derives request schemas from the DTOs. The customizer documents framework errors, headers and explicit public parameters. It expands the existing report handler's constrained group parameter into five concrete paths alongside the summary. ReportSchemas describes the corresponding projections, health map and RFC 9457 extension. This avoids serializing entities, injected principals or servlet objects into the contract. Runtime validation remains in the existing services and deserializers. The schema describes examples and defaults, which may differ from deployment settings. UTF-8 byte limits and database uniqueness still require server-side checks.
+
+### Bearer authorization
+
+```mermaid
+sequenceDiagram
+    actor Developer
+    participant UI as Swagger UI
+    participant API as LinkForge
+    Developer->>UI: Enter disposable registration data
+    UI->>API: POST register then POST login
+    API-->>UI: Profile then signed accessToken
+    Developer->>UI: Authorize with token value only
+    UI->>API: Private request with Authorization Bearer
+    API->>API: Verify JWT, enforce quota and ownership
+    API-->>UI: Real response
+    Developer->>UI: Logout or reload to clear UI authorization
+```
+
+Only protected operations have bearerAuth requirements. Public health, registration, login and redirects require no authorization. An invalid explicitly supplied bearer token can still fail verification. The relative server URL / targets the same origin at the root context. Review the server path if mounting behind a prefix. Never use a third-party Swagger viewer with real credentials. Persistence, URL configuration overrides and the external validator are disabled. Logging out of the UI clears local authorization and does not revoke the JWT.
+
+### Request handling
+
+```mermaid
+flowchart TD
+    A[Incoming request] --> B{Documentation request?}
+    B -->|No| C[Existing business security rules]
+    B -->|Yes| D{API_DOCS_ENABLED at startup}
+    D -->|false by default| E[No Springdoc mappings or UI assets]
+    D -->|true| F[Allow listed GET paths]
+    F --> G[Springdoc spec, configuration or UI assets]
+    C --> H[Existing quotas and controller selection]
+    H --> I[Only public redirect controller can mark a click]
+```
+
+Set `$env:API_DOCS_ENABLED = "true"` in PowerShell before startup or set the variable in IntelliJ. Restart with false to disable. GET /swagger-ui.html redirects to /swagger-ui/index.html. The UI reads /v3/api-docs/swagger-config and /v3/api-docs. YAML is at /v3/api-docs.yaml. Only the HTML, required scripts, styles and icons are granted public GET access when enabled. Static resource auto-mappings remain disabled. The single-segment /swagger-ui is still a possible legacy code lookup. New aliases swagger, swagger-ui, v3 and webjars already have reservation checks. There is no new alias restriction.
+
+Controller-specific quota selection excludes the documentation handlers. The UI entry point's 302 carries no redirect resolution marker and cannot create a click. Requests made through Try it out reach business handlers with normal quotas, writes, lifecycle and privacy implications. Browser redirect following and CORS may obscure the original 302.
+
+OpenApiDisabledTests checks the disabled surface. OpenApiIT exercises enabled docs with real Redis and PostgreSQL, compares the operation inventory, verifies schema references and checks isolation. Reproduce with the [suite commands](environment-configuration.md#isolation-and-troubleshooting). Update the operation annotations, report expansion, quotas and tests together whenever a route or wire shape changes. CI cannot infer every business rule or guarantee that future UI assets still match the explicit allowlist.

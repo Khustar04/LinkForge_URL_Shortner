@@ -7,6 +7,11 @@
 .env.*
 !.env.example
 /.run/
+# Local manual verification guides and their phase-specific workspaces
+/docs/phase8-verification.md
+/docs/phase9-verification.md
+/docs/phase8-verification/
+/docs/phase9-verification/
 *.local.properties
 *.local.yml
 *.local.yaml

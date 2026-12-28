@@ -14,6 +14,7 @@ import jakarta.servlet.DispatcherType;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletRequestWrapper;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpMethod;
@@ -46,7 +47,7 @@ public class ApiSecurityConfiguration {
 
     @Bean
     SecurityFilterChain apiSecurity(HttpSecurity http, JwtDecoder jwtDecoder, ObjectMapper mapper,
-            ObjectProvider<HandlerMapping> mappings) throws Exception {
+            ObjectProvider<HandlerMapping> mappings, @Value("${app.docs.enabled:false}") boolean docs) throws Exception {
         var errors = new SecurityProblemHandler(mapper);
         var jwtAuthentication = new JwtAuthenticationConverter();
         jwtAuthentication.setJwtGrantedAuthoritiesConverter(jwt -> List.of());
@@ -67,7 +68,15 @@ public class ApiSecurityConfiguration {
                 .exceptionHandling(exceptions -> exceptions.authenticationEntryPoint(errors).accessDeniedHandler(errors))
                 .oauth2ResourceServer(resource -> resource.authenticationEntryPoint(errors).accessDeniedHandler(errors)
                         .jwt(jwt -> jwt.decoder(jwtDecoder).jwtAuthenticationConverter(jwtAuthentication)))
-                .authorizeHttpRequests(requests -> requests
+                .authorizeHttpRequests(requests -> {
+                    if (docs) {
+                        requests.requestMatchers(HttpMethod.GET, "/v3/api-docs", "/v3/api-docs.yaml",
+                                "/v3/api-docs/swagger-config", "/swagger-ui.html", "/swagger-ui/index.html",
+                                "/swagger-ui/index.css", "/swagger-ui/swagger-ui.css", "/swagger-ui/swagger-ui-bundle.js",
+                                "/swagger-ui/swagger-ui-standalone-preset.js", "/swagger-ui/swagger-initializer.js",
+                                "/swagger-ui/favicon-16x16.png", "/swagger-ui/favicon-32x32.png").permitAll();
+                    }
+                    requests
                         .dispatcherTypeMatchers(DispatcherType.ERROR).permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/auth/register", "/api/v1/auth/login").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/health").permitAll()
@@ -75,7 +84,8 @@ public class ApiSecurityConfiguration {
                                 UrlController.OWNED_URL_PATH, AnalyticsController.ROOT, AnalyticsController.GROUP).authenticated()
                         .requestMatchers(HttpMethod.POST, UrlController.URLS_PATH).authenticated()
                         .requestMatchers(HttpMethod.DELETE, UrlController.OWNED_URL_PATH).authenticated()
-                        .anyRequest().access(new MvcCompatibility(mappings)))
+                        .anyRequest().access(new MvcCompatibility(mappings));
+                })
                 .build();
     }
 
