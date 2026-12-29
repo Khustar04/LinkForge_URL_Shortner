@@ -60,7 +60,8 @@ async function until(label, fn, seconds = 30) {
   check(false, label);
 }
 async function request(path, { token, body, method = body ? 'POST' : 'GET' } = {}) {
-  const headers = {};
+  // Synchronous Docker calls can delay socket close events across app replacement.
+  const headers = { Connection: 'close' };
   if (token) headers.Authorization = 'Bearer ' + token;
   if (body) headers['Content-Type'] = 'application/json';
   const response = await fetch(base + path, {
@@ -241,7 +242,9 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
 try {
   await run();
 } catch (error) {
-  console.error('FAILED', phase, /^(Check failed:|Docker failed:)/.test(error.message) ? error.message : error.name);
+  const code = error.cause?.code;
+  const transport = typeof code === 'string' && /^[A-Z][A-Z0-9_]{1,39}$/.test(code) ? ' ' + code : '';
+  console.error('FAILED', phase, /^(Check failed:|Docker failed:)/.test(error.message) ? error.message : error.name + transport);
   process.exitCode = 1;
 } finally {
   try { cleanup(); } catch {
