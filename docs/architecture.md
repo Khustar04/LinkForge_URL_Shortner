@@ -794,3 +794,21 @@ Set `$env:API_DOCS_ENABLED = "true"` in PowerShell before startup or set the var
 Controller-specific quota selection excludes the documentation handlers. The UI entry point's 302 carries no redirect resolution marker and cannot create a click. Requests made through Try it out reach business handlers with normal quotas, writes, lifecycle and privacy implications. Browser redirect following and CORS may obscure the original 302.
 
 OpenApiDisabledTests checks the disabled surface. OpenApiIT exercises enabled docs with real Redis and PostgreSQL, compares the operation inventory, verifies schema references and checks isolation. Reproduce with the [suite commands](environment-configuration.md#isolation-and-troubleshooting). Update the operation annotations, report expansion, quotas and tests together whenever a route or wire shape changes. CI cannot infer every business rule or guarantee that future UI assets still match the explicit allowlist.
+
+## Phase 10 container topology
+
+The [deployment guide](deployment.md) describes the optional Compose runtime. The host launcher and IDE still use their own settings. Docker builds the same modular monolith using the Maven Wrapper and Java 21.
+
+```mermaid
+flowchart LR
+    Host[Loopback client] -->|Published HTTP port| App
+    subgraph Project[Compose backend network]
+        App[One non-root JVM on port 8080]
+        App -->|JDBC postgres:5432| PG[(PostgreSQL 18)]
+        App -->|Lettuce redis:6379| Redis[(Ephemeral Redis)]
+        App -->|Bounded click worker| PG
+    end
+    PG --> Data[Project pgdata volume]
+```
+
+Compose waits for an authenticated SQL check and Redis PONG before starting Java. Flyway and Hibernate initialize inside the JVM. The application health route measures HTTP availability only. JVM-local cache stripes require one active application instance. Redis counters can reset when Redis restarts. Persistent user, URL and click data belong to PostgreSQL.

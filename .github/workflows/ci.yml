@@ -28,7 +28,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
       redis:
-        image: redis@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030 # Redis 8.12.2
+        image: redis@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71 # Redis 8.12.2
         ports:
           - 6379/tcp
         options: >-
@@ -83,3 +83,15 @@ jobs:
       - name: Test the local launcher with temporary fixtures
         shell: powershell
         run: .\scripts\test-run-local.ps1 -ExpectedJava ${{ matrix.java }}
+
+  compose:
+    needs: [verify, windows-launcher]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build and exercise disposable Compose stack
+        timeout-minutes: 27
+        run: node scripts/verify-compose.mjs

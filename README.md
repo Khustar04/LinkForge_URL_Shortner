@@ -8,7 +8,7 @@
 ![Redis](https://img.shields.io/badge/Redis-8-B52820)
 ![OpenAPI](https://img.shields.io/badge/OpenAPI-3.1-405B73)
 
-**V2 · Phase 9** | Local regression and executable JAR smoke tests passed on `develop/v2`. Hosted GitHub Actions verification is pending.
+**V2 · Phase 10** | Docker Compose implementation and local regression complete on `develop/v2`. The security review covers isolated local use only. See [hosted CI for develop/v2](https://github.com/Khustar04/LinkForge_URL_Shortner/actions/workflows/ci.yml?query=branch%3Adevelop%2Fv2).
 
 A short link may outlive the campaign that created it. LinkForge keeps its code reserved after expiration or deletion so an old message can never be redirected to a new owner's destination through alias reuse. PostgreSQL enforces that rule across generated codes and custom aliases. Redis can serve repeat redirects, while the owner retains control over private data and deletion.
 
@@ -20,7 +20,22 @@ A short link may outlive the campaign that created it. LinkForge keeps its code 
 - **Redis** caches active redirects until the earlier of cache expiry and link expiry. An atomic Lua script enforces separate IP and account quotas.
 - **Asynchronous analytics** records successful redirects through a bounded queue and powers six owner-only reports.
 
-**Table of contents** · [Overview](#overview) · [Getting started](#getting-started) · [API](#api-reference) · [Stack](#technology-decisions) · [Architecture](#system-architecture) · [Flows](#request-flows) · [Database](#database-architecture) · [Security](#security-architecture) · [Reliability](#performance-and-reliability) · [Testing](#testing-and-quality) · [Scaling](#scalability-roadmap) · [Evolution](#project-evolution) · [Engineering](#engineering-concepts) · [Author](#author)
+**Table of contents** · [Docker](#docker-quick-start) · [Overview](#overview) · [Getting started](#getting-started) · [API](#api-reference) · [Stack](#technology-decisions) · [Architecture](#system-architecture) · [Flows](#request-flows) · [Database](#database-architecture) · [Security](#security-architecture) · [Reliability](#performance-and-reliability) · [Testing](#testing-and-quality) · [Scaling](#scalability-roadmap) · [Evolution](#project-evolution) · [Engineering](#engineering-concepts) · [Author](#author)
+
+## Docker quick start
+
+Use Docker Desktop with Linux containers or Docker Engine with BuildKit and a current Compose plugin. From the repository root, follow [first-time credential setup](docs/deployment.md#first-time-credential-setup) to create a private `.env.compose` from [.env.compose.example](.env.compose.example). No host JDK, Maven, PostgreSQL or Redis is needed.
+
+```powershell
+$env:COMPOSE_ENV_FILES = (Resolve-Path .env.compose).Path
+docker compose up -d --build
+docker compose ps
+Invoke-RestMethod http://127.0.0.1:8080/api/v1/health
+```
+
+Wait for all three services to become healthy. For an occupied port, set `LF_PORT=18080` in `.env.compose` and use that port in the URL. For local [Swagger UI](http://127.0.0.1:8080/swagger-ui/index.html), set `LF_API_DOCS_ENABLED=true` and rerun the startup command. Documentation defaults off.
+
+Use `docker compose down` to remove containers and retain the PostgreSQL volume. **Adding `-v` deletes persisted database data.** See [deployment and troubleshooting](docs/deployment.md) or [run without containers](#getting-started).
 
 ## Overview
 
@@ -88,7 +103,7 @@ In another terminal run `Invoke-RestMethod http://127.0.0.1:8080/api/v1/health`.
 For isolated local development with Docker, use a free loopback port. The image matches the [CI workflow](.github/workflows/ci.yml).
 
 ```powershell
-$image = 'redis@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030'
+$image = 'redis@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71'
 docker run -d --name linkforge-redis -p 127.0.0.1:6379:6379 $image
 docker exec linkforge-redis redis-cli PING
 ```
@@ -448,7 +463,7 @@ Rejected requests return **429** with a positive `Retry-After` rounded up to sec
 
 The [test tree](src/test/java/com/linkforge) combines deterministic clock and validation tests, Mockito service tests, MockMvc security checks and signed-token workflows with PostgreSQL. Integration cases cover collision retries, concurrent alias claims, owner isolation, lifecycle boundaries, cache lookup counts, limiter contention, outage behavior, worker failures and OpenAPI contracts.
 
-**Local regression passed on JDK 25.0.2.** The standard and OpenAPI reports cover 302 tests. A separate run against disposable PostgreSQL and Redis verified the remaining 18 integration tests. Across both sets of reports, all 320 test identifiers were distinct, with zero failures, errors or skips.
+**Local regression passed on Java 21.0.11 and 25.0.2.** Both runtimes ran the same 320 test identities with zero failures, errors or skips. The standard and OpenAPI suites cover 302 tests. The remaining 18 exercise Redis and analytics with isolated services.
 
 | Verification group | Passing cases |
 |---|---:|
@@ -462,7 +477,11 @@ The [test tree](src/test/java/com/linkforge) combines deterministic clock and va
 
 **Executable JAR smoke test.** With documentation enabled, the packaged application started on Java 25 against isolated PostgreSQL and Redis. Health, OpenAPI JSON, OpenAPI YAML and the Swagger UI entry page each returned HTTP 200. Earlier compatibility runs also passed the Maven inventory on JDK 21.0.11 and verified health and OpenAPI JSON with the Java 25 build running on Java 21. Repeated runs do not increase the test count.
 
-**Hosted CI remains pending** until GitHub Actions completes successfully for the latest Phase 9 revision.
+**Phase 10 local verification.** After the Tomcat and Redis updates, all 107 Compose checks passed against disposable services, including database recreation, outages, cache recovery and teardown. The 21 earlier PowerShell checks still apply to the unchanged launcher. A warm redirect can succeed during a database outage even when its analytics write fails.
+
+The developer reported 169 manual checks across experiments 1–5. The [deployment security review](docs/deployment.md#image-security-review) covers the Tomcat 11.0.30 patch, Redis 8.12.2 rebuild and remaining PostgreSQL and Redis findings.
+
+**Hosted verification.** [Phase 9 CI run 16](https://github.com/Khustar04/LinkForge_URL_Shortner/actions/runs/52347989744) passed for `be54a7d`. Check [hosted CI for develop/v2](https://github.com/Khustar04/LinkForge_URL_Shortner/actions/workflows/ci.yml?query=branch%3Adevelop%2Fv2) for the result on each commit. The Compose job depends on both Java and Windows matrices. Run `node scripts/verify-compose.mjs` with Node.js 22+ and Docker to exercise the isolated stack locally.
 
 ### Maintainer commands
 
@@ -476,7 +495,7 @@ Use a clean shell with Docker running. Leave all `TEST_DB_*` variables unset for
 Use `-ExpectedJava 21` when Java 21 is first on PATH. For the dedicated suites, use a **different** Redis instance on an unused loopback port. In a fresh terminal, use the same pinned image as above.
 
 ```powershell
-$image = 'redis@sha256:e490f9a6ba3361161b216cfd6f2fc4126c6e41d63b4c3611fb36dd3f14757030'
+$image = 'redis@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71'
 docker run -d --name linkforge-env-test-redis -p 127.0.0.1:6380:6379 $image
 docker port linkforge-env-test-redis
 docker exec linkforge-env-test-redis redis-cli PING
@@ -524,7 +543,8 @@ A capacity study would model hot aliases, cache hit rate, read/write mix, geogra
 | V1 | PostgreSQL-backed shortening, random codes, transactional collision retries, public redirects and structured errors. |
 | V2 phases 1–5 | Registration, JWTs, ownership, aliases, pagination, expiration and idempotent soft deletion. Legacy links remain public. |
 | V2 phases 6–8 | Lifecycle-aware caching, atomic quotas and asynchronous analytics with private reports. |
-| V2 phase 9 · local checks passed, hosted CI pending | OpenAPI and Swagger UI, contract checks and local runtime tooling. |
+| V2 phase 9 · hosted CI passed | OpenAPI and Swagger UI, contract checks and local runtime tooling. |
+| V2 phase 10 · local deployment | Multi-stage image, Compose deployment and isolated container checks. |
 
 The [commit history](https://github.com/Khustar04/LinkForge_URL_Shortner/commits/develop/v2/) records implementation milestones. The Maven artifact version, health payload and API prefix are separate from the project milestone.
 
