@@ -1,0 +1,57 @@
+html:has(.lf-dialog[open]) {
+  overflow: hidden;
+}
+.lf-dialog::backdrop {
+  background: color-mix(in srgb, var(--color-deep-ink) 56%, transparent);
+}
+.lf-skeleton {
+  background: color-mix(in srgb, var(--lf-brand) 12%, var(--lf-card));
+}
+@media (prefers-reduced-motion: no-preference) {
+  .lf-dialog[open] {
+    animation: lf-enter var(--lf-modal) var(--ease-lift);
+  }
+  .lf-toast {
+    animation: lf-enter var(--lf-confirm) var(--ease-enter);
+  }
+  .lf-spin {
+    animation: lf-rotate 0.8s linear infinite;
+  }
+  .lf-skeleton {
+    animation: lf-pulse 1.6s ease-in-out infinite alternate;
+  }
+  .lf-indeterminate {
+    animation: lf-slide 1.3s ease-in-out infinite alternate;
+  }
+}
+@keyframes lf-enter {
+  from {
+    opacity: 0;
+    transform: translateY(0.5rem);
+  }
+}
+@keyframes lf-rotate {
+  to {
+    transform: rotate(1turn);
+  }
+}
+@keyframes lf-pulse {
+  to {
+    opacity: 0.48;
+  }
+}
+@keyframes lf-slide {
+  to {
+    transform: translateX(200%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .lf-indeterminate {
+    width: 100%;
+    background: repeating-linear-gradient(
+      120deg,
+      var(--lf-brand) 0 4px,
+      transparent 4px 8px
+    );
+  }
+}

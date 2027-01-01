@@ -2,6 +2,8 @@
 
 **A Java backend for sharing short links, controlling their lifetime and measuring redirects without identifying individual visitors.**
 
+The [frontend foundation](frontend/README.md) includes the React design system through Phase 3F, development previews and browser verification. The production UI still uses route placeholders. Backend setup remains independent.
+
 ![Java](https://img.shields.io/badge/Java-21%20%7C%2025-355C7D)
 ![Spring Boot](https://img.shields.io/badge/Spring%20Boot-4.1.3-437C31)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18-336791)

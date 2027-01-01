@@ -1,0 +1,122 @@
+/* LinkForge palette and role pairs. Pastels use deep ink in both themes. */
+@theme static {
+  --color-royal-violet: #7047eb;
+  --color-deep-violet: #5635c7;
+  --color-soft-lavender: #e9dfff;
+  --color-warm-peach: #ffd8bd;
+  --color-butter-yellow: #f8e9a1;
+  --color-soft-mint: #c7ebd8;
+  --color-powder-blue: #d5e5ff;
+  --color-paper: #f9f8f5;
+  --color-deep-ink: #201d2b;
+  --color-white: #fff;
+  --color-success: #1b6e4a;
+  --color-warning: #7a5b00;
+  --color-error: #ba1a1a;
+  --on-status: var(--color-white);
+
+  --spacing: 0.25rem;
+  --radius-sm: 0.5rem;
+  --radius-field: 0.75rem;
+  --radius-md: 1rem;
+  --radius-lg: 1.25rem;
+  --radius-xl: 1.5rem;
+  --shadow-card: 0 8px 24px -4px rgb(32 29 43 / 6%);
+  --shadow-floating: 0 16px 40px -8px rgb(32 29 43 / 12%);
+  --ease-press: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --ease-lift: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-enter: cubic-bezier(0.16, 1, 0.3, 1);
+}
+:root {
+  color-scheme: light;
+  --lf-surface: var(--color-paper);
+  --lf-card: var(--color-white);
+  --lf-muted: #f3f0f8;
+  --lf-ink: var(--color-deep-ink);
+  --lf-secondary: #706c7a;
+  --lf-brand: var(--color-royal-violet);
+  --lf-action-ink: var(--color-white);
+  --lf-danger: var(--color-error);
+  --lf-caution: var(--color-butter-yellow);
+  --lf-on-caution: var(--color-deep-ink);
+  --lf-field-edge: color-mix(in srgb, var(--lf-secondary) 80%, var(--lf-card));
+  --lf-info: var(--color-powder-blue);
+  --lf-hover: var(--color-deep-violet);
+  --lf-container: var(--color-soft-lavender);
+  --lf-peach: var(--color-warm-peach);
+  --lf-mint: var(--color-soft-mint);
+  --lf-on-peach: var(--color-deep-ink);
+  --lf-on-mint: var(--color-deep-ink);
+  --lf-border: #e8e5ed;
+  --lf-strong: #cac3d8;
+  --lf-press: 120ms;
+  --lf-lift: 180ms;
+  --lf-confirm: 240ms;
+  --lf-modal: 260ms;
+  --lf-chart: 420ms;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --lf-surface: #14121d;
+  --lf-card: #1d1928;
+  --lf-muted: #262234;
+  --lf-ink: var(--color-paper);
+  --lf-secondary: #aea8bc;
+  --lf-brand: #b29dff;
+  --lf-action-ink: var(--lf-surface);
+  --lf-danger: color-mix(in srgb, var(--color-error) 35%, var(--color-white));
+  --lf-caution: color-mix(
+    in srgb,
+    var(--color-butter-yellow) 16%,
+    var(--lf-card)
+  );
+  --lf-on-caution: var(--color-butter-yellow);
+  --lf-field-edge: color-mix(in srgb, var(--lf-secondary) 85%, var(--lf-card));
+  --lf-info: color-mix(in srgb, var(--color-powder-blue) 14%, var(--lf-card));
+  --lf-hover: #ccbdff;
+  --lf-container: color-mix(
+    in srgb,
+    var(--color-royal-violet) 32%,
+    var(--lf-card)
+  );
+  --lf-peach: #422b19;
+  --lf-mint: #163629;
+  --lf-on-peach: var(--color-warm-peach);
+  --lf-on-mint: var(--color-soft-mint);
+  --lf-border: #322e3e;
+  --lf-strong: #494455;
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --lf-press: 0ms;
+    --lf-lift: 0ms;
+    --lf-confirm: 0ms;
+    --lf-modal: 0ms;
+    --lf-chart: 0ms;
+  }
+}
+@theme inline {
+  --color-surface: var(--lf-surface);
+  --color-card: var(--lf-card);
+  --color-muted: var(--lf-muted);
+  --color-ink: var(--lf-ink);
+  --color-secondary: var(--lf-secondary);
+  --color-brand: var(--lf-brand);
+  --color-action-ink: var(--lf-action-ink);
+  --color-danger: var(--lf-danger);
+  --color-caution: var(--lf-caution);
+  --color-on-caution: var(--lf-on-caution);
+  --color-info: var(--lf-info);
+  --color-brand-hover: var(--lf-hover);
+  --color-brand-container: var(--lf-container);
+  --color-peach: var(--lf-peach);
+  --color-mint: var(--lf-mint);
+  --color-on-peach: var(--lf-on-peach);
+  --color-on-mint: var(--lf-on-mint);
+  --color-focus: var(--lf-brand);
+  --color-border: var(--lf-border);
+  --color-border-strong: var(--lf-strong);
+  --color-on-status: var(--on-status);
+  --default-transition-duration: var(--lf-lift);
+  --default-transition-timing-function: var(--ease-lift);
+}

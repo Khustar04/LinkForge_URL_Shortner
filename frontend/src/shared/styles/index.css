@@ -1,0 +1,21 @@
+@import "tailwindcss" source(none);
+@import "./tokens.css";
+@import "./typography.css";
+@import "./controls.css";
+@import "./feedback.css";
+@import "./navigation.css";
+@source "../../**/*.{ts,tsx}";
+@source not "../../**/*.test.*";
+@layer base {
+  body {
+    background: var(--lf-surface);
+    color: var(--lf-ink);
+  }
+  :focus-visible {
+    outline: 3px solid var(--lf-brand);
+    outline-offset: 4px;
+  }
+  button {
+    cursor: pointer;
+  }
+}

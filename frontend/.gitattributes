@@ -1,0 +1,4 @@
+# Keep Prettier input consistent on Windows and Linux.
+* text=auto eol=lf
+*.woff2 binary
+*.webp binary
