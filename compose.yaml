@@ -1,0 +1,72 @@
+services:
+  app:
+    build: .
+    restart: "on-failure:3"
+    stop_grace_period: 45s
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,size=96m
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    ports:
+      - "127.0.0.1:${LF_PORT:-8080}:8080"
+    environment:
+      SERVER_ADDRESS: 0.0.0.0
+      APP_BASE_URL: "http://127.0.0.1:${LF_PORT:-8080}"
+      DB_URL: "jdbc:postgresql://postgres:5432/${LF_DB_NAME:-linkforge_compose}"
+      DB_USERNAME: ${LF_DB_USER:-linkforge_app}
+      DB_PASSWORD: ${LF_DB_PASSWORD:?Set LF_DB_PASSWORD for Compose}
+      JWT_SECRET_BASE64: ${LF_JWT_SECRET_BASE64:?Set LF_JWT_SECRET_BASE64 for Compose}
+      REDIS_HOST: redis
+      REDIS_PORT: "6379"
+      REDIS_CACHE_ENABLED: "${LF_CACHE_ENABLED:-true}"
+      RATE_LIMIT_ENABLED: "${LF_RATE_LIMIT_ENABLED:-true}"
+      ANALYTICS_ENABLED: "${LF_ANALYTICS_ENABLED:-true}"
+      API_DOCS_ENABLED: "${LF_API_DOCS_ENABLED:-false}"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks: [backend]
+
+  postgres:
+    image: postgres:18.7-alpine@sha256:8b91ad9fee480dd9c050dd82285299bd6922db2a7cf19afb00fdb936ec561ce5
+    restart: "on-failure:3"
+    environment:
+      POSTGRES_DB: ${LF_DB_NAME:-linkforge_compose}
+      POSTGRES_PASSWORD: ${LF_POSTGRES_PASSWORD:?Set LF_POSTGRES_PASSWORD for Compose}
+      LF_DB_USER: ${LF_DB_USER:-linkforge_app}
+      LF_DB_PASSWORD: ${LF_DB_PASSWORD:?Set LF_DB_PASSWORD for Compose}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    configs:
+      - source: init
+        target: /docker-entrypoint-initdb.d/10-role.sql
+    healthcheck:
+      test: ["CMD-SHELL", "PGPASSWORD=\"$$LF_DB_PASSWORD\" psql -X -w -h 127.0.0.1 -U \"$$LF_DB_USER\" -d \"$$POSTGRES_DB\" -Atqc 'SELECT 1' | grep -qx 1"]
+      interval: 5s
+      timeout: 4s
+      retries: 12
+      start_period: 20s
+    networks: [backend]
+
+  redis:
+    image: redis:8@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71
+    restart: "on-failure:3"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    tmpfs: [/data]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -qx PONG"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    networks: [backend]
+
+networks:
+  backend:
+volumes:
+  pgdata:
+configs:
+  init:
+    file: ./docker/init.sql

@@ -7,6 +7,10 @@ permissions:
 
 jobs:
   verify:
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['21', '25']
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     services:
@@ -23,6 +27,15 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+      redis:
+        image: redis@sha256:1a83f8503a70bf0197c8a1dbf96a12ade5954714e9170955cc6e9159431b7a71 # Redis 8.12.2
+        ports:
+          - 6379/tcp
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
@@ -30,11 +43,55 @@ jobs:
       - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
         with:
           distribution: temurin
-          java-version: '21'
+          java-version: ${{ matrix.java }}
           cache: maven
+      - name: Generate an ephemeral JWT test key
+        run: printf 'TEST_JWT_SECRET_BASE64=%s\n' "$(openssl rand -base64 32)" >> "$GITHUB_ENV"
       - name: Verify with PostgreSQL
         env:
           TEST_DB_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports[5432] }}/linkforge_test_db
           TEST_DB_USERNAME: linkforge_ci
           TEST_DB_PASSWORD: linkforge-ci-disposable
         run: sh ./mvnw -B clean verify
+
+      - name: Verify Redis redirects with isolated PostgreSQL and Redis
+        env:
+          TEST_DB_URL: jdbc:postgresql://127.0.0.1:${{ job.services.postgres.ports[5432] }}/linkforge_test_db
+          TEST_DB_USERNAME: linkforge_ci
+          TEST_DB_PASSWORD: linkforge-ci-disposable
+          TEST_REDIS_PORT: ${{ job.services.redis.ports[6379] }}
+        run: |
+          sh ./mvnw -B -Dtest=RedisRedirectIT test
+          sh ./mvnw -B -Dtest=RateLimitIT test
+          sh ./mvnw -B -Dtest=AnalyticsIT,AnalyticsFallbackIT,ClickWorkerIT test
+          sh ./mvnw -B -Dtest=OpenApiIT test
+
+  windows-launcher:
+    runs-on: windows-2025
+    strategy:
+      fail-fast: false
+      matrix:
+        java: ['21', '25']
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654
+        with:
+          distribution: temurin
+          java-version: ${{ matrix.java }}
+      - name: Test the local launcher with temporary fixtures
+        shell: powershell
+        run: .\scripts\test-run-local.ps1 -ExpectedJava ${{ matrix.java }}
+
+  compose:
+    needs: [verify, windows-launcher]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd
+        with:
+          persist-credentials: false
+      - name: Build and exercise disposable Compose stack
+        timeout-minutes: 27
+        run: node scripts/verify-compose.mjs

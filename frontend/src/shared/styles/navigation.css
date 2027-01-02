@@ -1,0 +1,35 @@
+.lf-nav {
+  position: relative;
+}
+.lf-nav[aria-current="page"]::before {
+  content: "";
+  position: absolute;
+  left: 2px;
+  width: 3px;
+  height: 50%;
+  border-radius: var(--radius-sm);
+  background: var(--lf-brand);
+}
+.lf-dialog[data-drawer] {
+  margin: 0;
+  width: min(21rem, 90vw);
+  max-width: none;
+  height: 100dvh;
+  max-height: none;
+  border-radius: 0 var(--radius-xl) var(--radius-xl) 0;
+  background: var(--lf-muted);
+  overscroll-behavior: contain;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .lf-dialog[data-drawer][open] {
+    animation: lf-drawer var(--lf-modal) var(--ease-enter);
+  }
+  .lf-menu:popover-open {
+    animation: lf-enter var(--lf-lift) var(--ease-enter);
+  }
+}
+@keyframes lf-drawer {
+  from {
+    translate: -100%;
+  }
+}

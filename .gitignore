@@ -6,7 +6,18 @@
 .env
 .env.*
 !.env.example
+!.env.compose.example
 /.run/
+# Local manual verification guides and their phase-specific workspaces
+/docs/phase8-verification.md
+/docs/phase9-verification.md
+/docs/phase8-verification/
+/docs/phase9-verification/
+/docs/phase10-verification.md
+/docs/phase10-verification/
+# Private frontend development documentation and verification evidence
+/docs/Frontend/
+/frontend/docs/Frontend/
 *.local.properties
 *.local.yml
 *.local.yaml

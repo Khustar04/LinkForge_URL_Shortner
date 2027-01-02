@@ -1,5 +1,7 @@
 package com.linkforge;
 
+import java.security.SecureRandom;
+import java.util.Base64;
 import java.util.Map;
 import java.util.Objects;
 import java.util.regex.Pattern;
@@ -11,6 +13,7 @@ import org.testcontainers.DockerClientFactory;
 
 final class PostgresTestDatabase {
 
+    private static final String TEST_SIGNING_KEY = testSigningKey();
     private static final String TEST_DATABASE = "linkforge_test_db";
     private static final Pattern TEST_URL = Pattern.compile(
             "jdbc:postgresql://(?:[A-Za-z0-9.-]+|\\[[0-9A-Fa-f:]+\\])(?::[0-9]{1,5})?/" + TEST_DATABASE);
@@ -20,6 +23,17 @@ final class PostgresTestDatabase {
 
     static void configure(DynamicPropertyRegistry properties) {
         configure(properties, System.getenv());
+        properties.add("jwt.secret-base64", () -> TEST_SIGNING_KEY);
+    }
+
+    private static String testSigningKey() {
+        String ciKey = System.getenv("TEST_JWT_SECRET_BASE64");
+        if (ciKey != null && !ciKey.isBlank()) {
+            return ciKey;
+        }
+        byte[] bytes = new byte[32];
+        new SecureRandom().nextBytes(bytes);
+        return Base64.getEncoder().encodeToString(bytes);
     }
 
     static void configure(DynamicPropertyRegistry properties, Map<String, String> environment) {

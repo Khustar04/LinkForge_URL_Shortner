@@ -1,0 +1,8 @@
+node_modules
+.npm-cache*
+blob-report
+dist
+coverage
+playwright-report
+test-results
+package-lock.json

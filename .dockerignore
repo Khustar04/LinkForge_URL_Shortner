@@ -1,0 +1,9 @@
+# Allow only the build inputs. Excludes Git, .env*, docs, target, IDE files and tests.
+**
+!pom.xml
+!mvnw
+!.mvn/wrapper/maven-wrapper.properties
+!src/main/java/**/*.java
+!src/main/resources/application.properties
+!src/main/resources/db/migration/*.sql
+!src/main/resources/redis/*.lua

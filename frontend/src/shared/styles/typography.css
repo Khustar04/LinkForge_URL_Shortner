@@ -1,0 +1,67 @@
+/* Fontsource Variable 6.0.2, Latin normal weight axes. OFL notices alongside each file. */
+@font-face {
+  font-family: "Plus Jakarta Sans";
+  src: url("/fonts/plus-jakarta-sans.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+}
+@font-face {
+  font-family: "DM Sans";
+  src: url("/fonts/dm-sans.woff2") format("woff2");
+  font-weight: 100 1000;
+  font-display: swap;
+}
+@font-face {
+  font-family: "JetBrains Mono";
+  src: url("/fonts/jetbrains-mono.woff2") format("woff2");
+  font-weight: 100 800;
+  font-display: swap;
+}
+@theme static {
+  --font-display: "Plus Jakarta Sans", system-ui, sans-serif;
+  --font-sans: "DM Sans", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
+  --text-display-lg: 3.5rem;
+  --text-display-lg--line-height: 3.875rem;
+  --text-display-lg--font-weight: 800;
+  --text-display-lg--letter-spacing: -0.075rem;
+  --text-display-md: 2.5rem;
+  --text-display-md--line-height: 2.875rem;
+  --text-display-md--font-weight: 700;
+  --text-display-md--letter-spacing: -0.05rem;
+  --text-headline-lg: 2rem;
+  --text-headline-lg--line-height: 2.375rem;
+  --text-headline-lg--font-weight: 700;
+  --text-headline-lg--letter-spacing: -0.03125rem;
+  --text-body-lg: 1rem;
+  --text-body-lg--line-height: 1.5rem;
+  --text-body-lg--font-weight: 400;
+  --text-body-lg--letter-spacing: 0rem;
+  --text-mono-md: 0.8125rem;
+  --text-mono-md--line-height: 1.125rem;
+  --text-mono-md--font-weight: 500;
+  --text-mono-md--letter-spacing: -0.00625rem;
+}
+@media (width < 48rem) {
+  :root {
+    --text-display-lg: 2rem;
+    --text-display-lg--line-height: 2.375rem;
+    --text-display-lg--letter-spacing: -0.0375rem;
+    --text-display-md: 1.75rem;
+    --text-display-md--line-height: 2.125rem;
+    --text-display-md--letter-spacing: -0.025rem;
+  }
+}
+@layer base {
+  body {
+    font: var(--text-body-lg)/var(--text-body-lg--line-height) var(--font-sans);
+  }
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    font-family: var(--font-display);
+  }
+}
