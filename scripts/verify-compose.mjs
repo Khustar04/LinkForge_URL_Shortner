@@ -123,7 +123,7 @@ async function run() {
   const history = docker('history', '--no-trunc', app.Image);
   check(!secrets.some(k => image.includes(env[k]) || history.includes(env[k])), 'no runtime secrets in image or history');
   console.log('Image bytes', JSON.parse(image)[0].Size);
-  check(sql("SELECT string_agg(version, ',' ORDER BY installed_rank) FROM flyway_schema_history WHERE success") === '1,2,3,4,5', 'Flyway V1 to V5');
+  check(sql("SELECT string_agg(version, ',' ORDER BY installed_rank) FROM flyway_schema_history WHERE success") === '1,2,3,4,5,6,7', 'Flyway V1 to V7');
   check(sql("SELECT rolsuper FROM pg_roles WHERE rolname='linkforge_app'") === 'f', 'non-superuser database role');
   check(sql('SHOW data_directory').startsWith('/var/lib/postgresql/18/'), 'PostgreSQL 18 volume layout');
   const pgVolume = inspect('postgres').Mounts.find(m => m.Destination === '/var/lib/postgresql').Name;
